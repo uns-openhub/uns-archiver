@@ -30,6 +30,18 @@ export interface ProjectAppConfig {
             /** Minimum time between controller supervisor restart attempts for this instance. */
             restartCooldownMs?: number;
         } | undefined;
+        /** Additional instance data for portable backup and restore, relative to the instance directory. */
+        backup?: {
+            files: ({
+                kind: "file" | "sqlite";
+                required: boolean;
+                path: string;
+            } | {
+                kind: "file" | "sqlite";
+                required: boolean;
+                pathFrom: string;
+            })[];
+        } | undefined;
         jwksWellKnownUrl?: string | undefined;
         kidWellKnownUrl?: string | undefined;
         env?: "dev" | "staging" | "test" | "prod";
@@ -174,6 +186,11 @@ export interface ProjectAppConfig {
     } | undefined;
     /** Archiver runtime settings. */
     archiver?: {
+        /** Persistent MQTT data inlet. Use one stable broker client ID across a reviewed source and successor. Only QoS 1 publishers have broker replay protection. */
+        qos1Input?: {
+            clientId: string;
+            sessionExpirySeconds: number;
+        } | undefined;
         /** Startup-only durable per-table journal limits. Defaults: 1 GiB database budget (half reserved for payloads), 64 MiB disk reserve, one million pending parts per table. Retained under event_storage/targets; never delete to resume a pause. */
         targetJournal?: {
             maxBytes?: number | undefined;

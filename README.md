@@ -539,6 +539,57 @@ through the existing reviewed lifecycle before relying on the new capability.
 Confirm actual source exit before resuming import from its old spool. Database
 commit acknowledgement loss can still produce append duplicates.
 
+### Durable MQTT input (QoS 1)
+
+For a new logical archive consumer, configure its dedicated telemetry subscriber:
+
+```json
+{
+  "archiver": {
+    "qos1Input": { "clientId": "history-line-a", "sessionExpirySeconds": 86400 }
+  },
+  "uns": { "handover": false }
+}
+```
+
+Merge these fields into the instance configuration. Choose a client ID unique to the
+logical archive subscription and use it on both sides of an ordered handover.
+Configure each effective QuestDB data and table mapping with `ingestMode: "dedup"`
+and an HTTP QuestDB endpoint. The writer checks existing tables' measurement keys
+before submitting rows. Distinct observations with identical topic, dimensions and
+timestamp need distinct stable `eventId` values. Retries must keep the original
+identity, timestamp and destination to converge to the same row.
+
+Publish measurements with QoS 1 and configure a persistent MQTT 5 broker with
+sufficient offline queue capacity and session lifetime. A matching UNS data or
+table packet is synced to the Archiver event journal and its directory before
+the subscriber acknowledges it. QoS 0 publications still have their original
+offline-delivery limitations. Exclusions and non-measurement packets retain their
+normal admission policy. QuestDB can be offline throughout admission.
+
+The source disconnects without unsubscribing. The held target resumes the same
+broker session and syncs incoming measurements to its own store, including
+measurements published in the interval between owners. Its writer waits for the
+source to drain and exit. Matching broker identity, filters and session settings
+are required. The local session checkpoint also makes a missing session visible
+after an ordinary restart. Keep the two instance stores independent. The usual
+control and API MQTT connections keep their generated IDs and clean sessions.
+
+For the local outage drill, use a disposable MQTT 5 broker and a disposable
+QuestDB container named `oh-qos1-fixture-db`. Bind their ports to loopback.
+Set `ARCHIVER_TEST_MQTT` and `ARCHIVER_TEST_QUESTDB` to those local URLs, then run:
+
+```bash
+pnpm run build
+ARCHIVER_TEST_NODE_CONTAINERS=1 ARCHIVER_TEST_STOP_QUESTDB=oh-qos1-fixture-db \
+  node --import tsx --test tests/archiver-qos0-handover.integration.test.ts
+```
+
+The test checks the database port mapping before stopping the container.
+It uses two disposable Node 22 containers with separate stores. The package
+directory and test temp directory must be mountable by Podman; select a shared
+`TMPDIR` when running Podman in a VM.
+
 ### Queued handover with an accepted MQTT gap
 
 Archiver advertises queued-handover protocol 1 with the corresponding
@@ -551,7 +602,7 @@ reports the positive lower bound seen during its inspection window, with its
 capture time. A partial scan with zero matches, stale evidence and an
 unconfirmed legacy import report an unknown count.
 
-The MQTT input subscribes at QoS 0. Review and explicitly accept the
+Without `archiver.qos1Input`, the MQTT input subscribes at QoS 0. Review and explicitly accept the
 `mqtt-qos0-gap-v1` boundary in Controller for each cutover. Messages published
 between source closure and target subscription acknowledgement can be lost.
 The broker has no replay cursor for this input, so the elapsed gap is

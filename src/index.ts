@@ -7,6 +7,7 @@ import {realpathSync as realpathSyncForStore} from "node:fs";
 import {openRetainedStoreLease, readRetainedStoreManifest, readRetainedStoreJson, resolveRetainedStoreResources, retainedStoreEntry, type RetainedStoreManifest, type StoreBinding} from "@uns-kit/core/runtime/retained-store.js";
 import {fileURLToPath} from "node:url";
 import { ReplayControl, replayControlApi, replayStatusOperations, replayCommandOperations, replayCommandOpenApiSchema } from "./replay-control.js";
+import { DurableMqttInput } from "@uns-kit/core/uns-mqtt/durable-input.js";
 import { occurrenceId, persistEventFile } from "./durable-event-file.js";
 import { targetControlApi, targetCommandOpenApiSchema, targetStatusOperatorOperations, targetControlOperatorOperations } from "./target-control-api.js";
 import { assertStoredQueueDrainedForHandover, createArchiverHandoverState } from "./archiver-handover-state.js";
@@ -101,9 +102,9 @@ type QueuedGapAdapter = {
   observeApplication(): ArchiverQueueObservation[];
   queueIdentity?: () => string;
   inputBoundary?: {
-    kind: "mqtt-qos0-gap-v1";
-    quiesceSource(): Promise<{ closedAt: number }>;
-    openTarget(): Promise<{ openedAt: number }>;
+    kind?: "mqtt-qos0-gap-v1";
+    quiesceSource(): Promise<string | { closedAt: number }>;
+    openTarget(checkpoint: string): Promise<string | { openedAt: number }>;
   };
   recoverSourceInput?: (checkpoint: string) => Promise<string>;
   drainApplication?: () => Promise<void>;
@@ -140,7 +141,7 @@ if ((queuedLaunchRequested || retainedStoreEntry(priorQueuedLedger)) && (!queued
   throw Error("Archiver MQTT does not support queued handover target activation with this SDK or store.");
 const queuedTarget = queuedGapSupported ? queuedSdk?.queuedHandoverTargetLaunch() : undefined;
 const queuedRecovery = queuedGapSupported ? queuedSdk?.queuedHandoverSourceRecoveryLaunch() : undefined;
-if (queuedTarget && !queuedTarget.acceptedInputLoss) throw Error("Archive MQTT handover requires accepted QoS 0 input loss.");
+
 const priorQueued = queuedGapSupported ? queuedSdk?.readQueuedHandoverState(instanceDirectory) : undefined;
 if (!queuedTarget && !queuedRecovery && priorQueued &&
   (priorQueued.pending || priorQueued.role !== "target" || priorQueued.evidence.at(-1)?.phase !== "target-released"))
@@ -253,6 +254,25 @@ function resolveIngestMode(storage: any, unsPacket: any): IngestMode {
 }
 
 let config = await ConfigFile.loadConfig();
+const persistentInput = config.archiver?.qos1Input;
+const requiresGapAcceptance = persistentInput === undefined;
+if (queuedTarget && Boolean(queuedTarget.acceptedInputLoss) !== requiresGapAcceptance)
+  throw Error("Archive MQTT handover input policy differs from the reviewed binding.");
+if (persistentInput && config.uns.handover !== false)
+  throw Error("Persistent archive input requires exclusive ownership; disable legacy RAM handover and use queued handover.");
+function validateDurableDestinations(current: typeof config) {
+  if (!current.archiver?.qos1Input) return;
+  for (const storage of current.questdb.dataStorage) {
+    for (const dataGroup of [undefined, ...(storage.dataGroups ?? []).map(group => group.name)]) {
+      for (const kind of ["data", "table"]) {
+        if (resolveIngestMode(storage, {message: { [kind]: {dataGroup} }}) !== "dedup")
+          throw Error("Persistent archive input requires dedup ingestion for all destination mappings.");
+      }
+    }
+  }
+}
+validateDurableDestinations(config);
+let durableReceiver: DurableMqttInput | undefined;
 const queuedMqttChannelsCompatible = [resolveMqttChannel(config.infra), resolveMqttChannel(config.infra, config.input)]
   .every(channel => !channel.clientId && channel.clean !== false && (channel.properties?.sessionExpiryInterval ?? 0) === 0);
 if (queuedLaunchRequested && !queuedMqttChannelsCompatible)
@@ -492,11 +512,13 @@ const questDbWriter = new QuestDBWriter(
   questDbOutput,
   questDbConfigurationString,
   config.questdb?.batch,
+  Boolean(persistentInput),
 );
 
 // Startup-only disk policy. The portable pause file contains no database credentials or event payloads.
 let fallbackStorageError: string | null = null;
 let lastDurableFileAt = 0;
+let newestEventFile: string | undefined;
 let replayControl: ReplayControl | undefined;
 let historicalImports: HistoricalImport | undefined;
 const targetJournal = questDbWriter.configureTargetJournal({
@@ -565,6 +587,7 @@ const storedReplay = new StoredEventReplay({
   failedStorageDirectory: FAILED_EVENT_STORAGE_DIR,
   eventFileExtension: EVENT_FILE_EXTENSION,
   processingExtension: EVENT_PROCESSING_EXTENSION,
+  exclusiveEventStore: Boolean(retainedLease),
   isReady: () => activeTopicsReady,
   isStopping: () => shuttingDown || !archiverCanWrite() || ingestionPaused || replayControl?.paused === true,
   hasLiveHeadroom: () =>
@@ -677,6 +700,7 @@ const archiverShutdown = createArchiverShutdown(
       // This proxy consumes data only. Flush its SDK housekeeping publications
       // even when the application is a passive successor; do not activate input
       // or the database writer just to stop the process cleanly.
+      await durableReceiver?.close();
       if (!queuedLaunchRequested || inputProcess?.isActive()) mqttInput?.setPublisherActive();
       if (inputProcess) await inputProcess.shutdown();
       else if (mqttInput) await mqttInput.stop();
@@ -1079,6 +1103,13 @@ async function reloadConfig(): Promise<{ dataStorageChanged: boolean; identitySu
   if (!queuedCommandsAllowed()) return { dataStorageChanged: false, identitySubscriptionChanged: false };
   // Invalid edits must not replace the last usable input policy/config.
   archiveTopicExclusionsSchema.parse((updated.questdb as typeof updated.questdb & { excludeTopics?: unknown }).excludeTopics ?? []);
+  if (persistentInput || updated.archiver?.qos1Input) {
+    const inputPlan = (item: typeof config) => JSON.stringify([item.archiver?.qos1Input, item.uns.handover,
+      resolveMqttChannel(item.infra, item.input), minimizeSubscriptionFilters(item.questdb.dataStorage.map(row => row.topic)).sort()]);
+    if (inputPlan(previous) !== inputPlan(updated))
+      throw Error("Persistent input connection and subscription changes require a reviewed restart.");
+    validateDurableDestinations(updated);
+  }
   config = updated;
   refreshArchiverRuntimeSettings();
   refreshIdentityBindingClient();
@@ -1251,6 +1282,7 @@ function queuedApplicationObservations() {
     live: ingestQueue!.snapshot(),
     files: storedReplay.diagnostics(),
     filesLastSpilledAt: lastDurableFileAt,
+    newestEventStillQueued: Boolean(newestEventFile && retainedStoreEntry(newestEventFile)?.isFile()),
     fileStorageFault: fallbackStorageError !== null || queuedAcceptanceFailed,
     targets: targetJournal.queuedHandoverWork(),
     legacy: legacyImports.status(),
@@ -1296,7 +1328,7 @@ async function registerQueuedArchiver() {
     } catch { return false; }
   };
   const assertTargetReleaseReady = () => {
-    if (!queuedActivationAcknowledged || !input.getInputReadiness() || queuedAcceptanceFailed || archiverCanWrite())
+    if (!queuedActivationAcknowledged || !(durableReceiver ? durableReceiver.ready : input.getInputReadiness()) || queuedAcceptanceFailed || archiverCanWrite())
       throw Error("Archiver target admission or effects hold is unconfirmed.");
   };
   await owner.enableQueuedHandover({
@@ -1317,7 +1349,7 @@ async function registerQueuedArchiver() {
         throw Error("Archiver target replay is paused.");
     },
     inputBoundary: {
-      kind: "mqtt-qos0-gap-v1",
+      ...(persistentInput ? {} : {kind: "mqtt-qos0-gap-v1" as const}),
       async quiesceSource() {
         assertSourceHandoverAcceptance();
         if (ingestionPaused || replayControl?.paused || targetJournal.snapshot().policy.rules.length)
@@ -1330,21 +1362,34 @@ async function registerQueuedArchiver() {
         await ingestQueue!.waitForIdle();
         spoolInactiveForHandover();
         assertSourceHandoverAcceptance();
-        const witness = await input.closeQueuedHandoverQos0Input();
+        if (durableReceiver && !durableReceiver.ready) throw Error("Persistent input session unavailable");
+        let witness: string | { closedAt: number };
+        if (durableReceiver) {
+          await durableReceiver.close();
+          witness = durableReceiver.checkpoint;
+        } else witness = await input.closeQueuedHandoverQos0Input();
         assertSourceHandoverAcceptance();
         queuedSourceClosed = true;
         return witness;
       },
-      async openTarget() {
+      async openTarget(checkpoint: string) {
         queuedHandoverEffects.assertHeld();
         if (!capacity()) throw Error("Archiver target cannot retain incoming data.");
-        const witness = await input.openQueuedHandoverQos0Input();
+        if (durableReceiver && checkpoint !== durableReceiver.checkpoint) throw Error("Source and target MQTT session or subscriptions differ");
+        let witness: string | { openedAt: number };
+        if (durableReceiver) {
+          await durableReceiver.open(true);
+          witness = durableReceiver.checkpoint;
+        } else witness = await input.openQueuedHandoverQos0Input();
         queuedActivationAcknowledged = true;
         return witness;
       },
     },
     async recoverSourceInput(checkpoint) {
-      await input.closeQueuedHandoverQos0Input();
+      if (durableReceiver) {
+        if (checkpoint !== durableReceiver.checkpoint) throw Error("Recovered source session differs");
+        await durableReceiver.close();
+      } else await input.closeQueuedHandoverQos0Input();
       assertSourceHandoverAcceptance();
       queuedSourceClosed = true;
       return checkpoint;
@@ -1711,6 +1756,8 @@ async function subscribeToTopics(topics: string[]) {
     : dataTopics;
 
   const desiredTopics = minimizeSubscriptionFilters(requestedTopics);
+  const controlTopics = identityEnrichmentEnabled ? [ENTITY_BINDING_INVALIDATION_TOPIC] : [];
+  const proxyTopics = persistentInput ? controlTopics : desiredTopics;
 
   if (desiredTopics.length < requestedTopics.length) {
     logger.info(
@@ -1728,6 +1775,35 @@ async function subscribeToTopics(topics: string[]) {
 
   if (!mqttInput) {
     const unsProxyProcess = archiverProcess();
+    if (persistentInput) {
+      if ([inputChannel.clientId, infraChannel.clientId].includes(persistentInput.clientId))
+        throw Error("The persistent telemetry session needs a distinct client ID from the control connections.");
+      const dataFilters = minimizeSubscriptionFilters(topicFilters);
+      const priorSession = targetJournal.getInputSessionCheckpoint();
+      durableReceiver = new DurableMqttInput({
+        ...persistentInput, channel: inputChannel, topics: dataFilters,
+        async admit(topic, payload) {
+          if (!dataFilters.some(filter => TopicMatcher.matches(filter, topic)) || !archiveTopicAdmission.accepts(topic)) return;
+          const message = payload.toString();
+          const packet = UnsPacket.parseMqttPacket(message);
+          if (!packet?.message.data && !packet?.message.table) return;
+          const event = {topic, message, _archiverOccurrenceId: randomUUID()};
+          saveEventToFileSync(event, event._archiverOccurrenceId);
+        },
+        onReady(ready) {
+          if (ready) targetJournal.confirmInputSession(durableReceiver!.checkpoint);
+          inputSubscriptionsConfirmed = ready;
+          inputObservationAt = Date.now();
+          publishInputReadinessChange(true);
+        },
+        onFailure(error) {
+          queuedAcceptanceFailed = true;
+          logger.error(`Persistent archive intake failed: ${error.message}`);
+        },
+      });
+      if (priorSession !== undefined && priorSession !== durableReceiver.checkpoint)
+        throw Error("Stored MQTT session belongs to a different input configuration.");
+    }
     mqttInput = await unsProxyProcess.createUnsMqttProxy(
       inputChannel.host,
       "unsArchiverInput",
@@ -1739,14 +1815,14 @@ async function subscribeToTopics(topics: string[]) {
           topics: desiredTopics,
           mode: "raw-uns-packet",
         }),
-        mqttSubToTopics: desiredTopics,
+        mqttSubToTopics: proxyTopics,
         subscribeThrottlingDelay: 0,
-        ...(managedQueuedInput ? { managedInput: true } : {}),
-        ...{ queuedHandoverQos0Input: managedQueuedInput ? true as const : undefined },
+        ...(managedQueuedInput && !persistentInput ? { managedInput: true } : {}),
+        ...{ queuedHandoverQos0Input: managedQueuedInput && !persistentInput ? true as const : undefined },
       }
     );
     mqttInput.event.on("mqttProxyStatus", event => {
-      if (event.event !== "mqtt-subscriptions-ready") return;
+      if (persistentInput || event.event !== "mqtt-subscriptions-ready") return;
       inputSubscriptionsConfirmed = event.value === 1;
       inputObservationAt = Date.now();
       publishInputReadinessChange(true);
@@ -1768,7 +1844,21 @@ async function subscribeToTopics(topics: string[]) {
         ingestQueue!.enqueue({ id: eventId, value: mqttEvent, bytes: estimateMqttEventBytes(mqttEvent) });
       }
     };
-    if (managedQueuedInput) {
+    if (durableReceiver) {
+      mqttInput.event.on("input", incoming => {
+        if (incoming.topic === ENTITY_BINDING_INVALIDATION_TOPIC) handleEntityBindingInvalidation(incoming.message);
+      });
+      if (!queuedTarget && !queuedRecovery) {
+        const receiver = durableReceiver;
+        const timer = setInterval(() => {
+          if (shuttingDown || queuedSourceClosing) { clearInterval(timer); return; }
+          if (!inputProcess?.isActive()) return;
+          clearInterval(timer);
+          void receiver.open(targetJournal.getInputSessionCheckpoint() !== undefined).catch(error => logger.error(`Persistent input failed to open: ${error.message}`));
+        }, 50);
+        timer.unref();
+      }
+    } else if (managedQueuedInput) {
       (mqttInput as QueuedGapProxy).setInputHandler(async incoming => {
         try { handleIncoming(receivedEvent(incoming)); }
         catch (error) { queuedAcceptanceFailed = true; throw error; }
@@ -1783,10 +1873,10 @@ async function subscribeToTopics(topics: string[]) {
       }
     });
     inputHandlerInstalled = true;
-    subscribedTopicFilters = desiredTopics;
+    subscribedTopicFilters = proxyTopics;
     await publishQuestDbMapping();
   } else {
-    const delta = subscriptionDelta(subscribedTopicFilters, desiredTopics);
+    const delta = subscriptionDelta(subscribedTopicFilters, proxyTopics);
     if (delta.unsubscribe.length > 0) {
       mqttInput.unsubscribeAsync(delta.unsubscribe);
     }
@@ -2193,6 +2283,7 @@ async function saveEventToFile(mqttEvent: any, eventId: string) {
 function saveEventToFileSync(mqttEvent: any, eventId: string): void {
   try {
     persistEventFile(EVENT_STORAGE_DIR, { ...mqttEvent, id: eventId }, eventId);
+    if (persistentInput) newestEventFile = path.join(EVENT_STORAGE_DIR, eventId + ".event");
     lastDurableFileAt = Date.now();
     fallbackStorageError = null;
   } catch (error) {

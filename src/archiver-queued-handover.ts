@@ -14,6 +14,7 @@ export type ArchiverQueueSnapshot = {
   live: Pick<BoundedIngestQueueSnapshot, "queuedEvents" | "processingEvents" | "spillingEvents">;
   files: StoredReplayDiagnostics;
   filesLastSpilledAt: number;
+  newestEventStillQueued?: boolean;
   fileStorageFault: boolean;
   targets: QueueCount & { transactions: number | null };
   legacy: readonly LegacySourceStatus[];
@@ -65,6 +66,15 @@ export function observeArchiverQueues(snapshot: ArchiverQueueSnapshot, now = Dat
     fileLane.quality = "lower-bound";
     fileLane.pending = inspection.queuedEvents;
     fileLane.inFlight = files.inFlight;
+  }
+  if (fileLane.quality === "unknown" && snapshot.newestEventStillQueued && !snapshot.fileStorageFault &&
+      !inspection.lastError && files.failed === 0) {
+    // Continuous durable intake can invalidate the most recent census before each freeze.
+    // The witnessed file proves positive work. Drain still requires a fresh exact zero.
+    fileLane.quality = "lower-bound";
+    fileLane.pending = 1;
+    fileLane.inFlight = files.inFlight;
+    fileLane.observedAt = now;
   }
   const legacyKnown = legacy.every(source => source.loaded && !source.error);
   const queuedLegacy = legacy.filter(source => source.job && !["completed", "cancelled"].includes(source.job.state));
