@@ -67,6 +67,8 @@ export type StoredEventReplayOptions = {
   eventFileExtension: string;
   processingExtension: string;
   currentProcessId?: number;
+  /** The caller holds the exclusive runtime lease on this event directory until replay closes. */
+  exclusiveEventStore?: boolean;
   isReady: () => boolean;
   isStopping: () => boolean;
   hasLiveHeadroom: () => boolean;
@@ -376,11 +378,9 @@ export class StoredEventReplay {
             await this.moveUnrecognizedProcessingFileToFailed(fileName);
             return;
           }
-          if (
-            parsed.ownerPid === this.currentProcessId ||
-            this.isProcessAlive(parsed.ownerPid)
-          )
-            return;
+          if (this.ownedProcessingFiles.has(fileName)) return;
+          if (!this.options.exclusiveEventStore &&
+              (parsed.ownerPid === this.currentProcessId || this.isProcessAlive(parsed.ownerPid))) return;
           const processingFilePath = path.join(
             this.options.eventStorageDirectory,
             fileName,
@@ -572,16 +572,19 @@ export class StoredEventReplay {
       fileName,
     );
     const processingFilePath = `${originalFilePath}.${this.currentProcessId}.${Date.now()}${this.options.processingExtension}`;
+    const lockName = path.basename(processingFilePath);
+    // Register before rename: the concurrent recovery scan can see the new name immediately.
+    this.ownedProcessingFiles.add(lockName);
     try {
       await fs.rename(originalFilePath, processingFilePath);
       this.lastMutationAt = Date.now();
-      this.ownedProcessingFiles.add(path.basename(processingFilePath));
       return {
         originalFileName: fileName,
         originalFilePath,
         processingFilePath,
       };
     } catch (error: any) {
+      this.ownedProcessingFiles.delete(lockName);
       if (
         error?.code === "ENOENT" ||
         error?.code === "EPERM" ||

@@ -284,6 +284,19 @@ export class TargetJournal<T> {
     }
   }
 
+  getInputSessionCheckpoint(): string | undefined {
+    const row = this.db.prepare("SELECT value FROM meta WHERE key='mqtt_input_session'").get();
+    if (!row) return undefined;
+    if (typeof row.value !== "string" || !/^[0-9a-f]{64}$/.test(row.value))
+      throw Error("Invalid archived MQTT session checkpoint");
+    return row.value;
+  }
+
+  confirmInputSession(checkpoint: string): void {
+    this.db.prepare("INSERT OR IGNORE INTO meta(key,value) VALUES ('mqtt_input_session',?)").run(checkpoint);
+    if (this.getInputSessionCheckpoint() !== checkpoint)
+      throw Error("Archive store belongs to a different MQTT input session");
+  }
   private syncDirectory(directory: string) {
     const descriptor = openSync(directory, "r");
     try {

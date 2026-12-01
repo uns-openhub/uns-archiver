@@ -53,6 +53,7 @@ const parseHttpExecConfig = (configurationString: string | undefined): QuestDbEx
   return { url: `${protocol}://${addr}/exec`, headers };
 };
 
+const measurementKeys = ["eventId", "topic", "attribute", "asset", "objectType", "objectId", "time"];
 type IngestMode = "append" | "dedup" | "window_replace" | undefined;
 
 export type QuestDbDependencyHealth = {
@@ -125,8 +126,10 @@ export class QuestDBWriter {
     private readonly questDbOutput: Sender,
     configurationString?: string,
     batchConfig?: QuestDbBatchConfig,
+    private readonly requireDedupKeys = false,
   ) {
     this.questDbExecConfig = parseHttpExecConfig(configurationString);
+    if (requireDedupKeys && !this.questDbExecConfig) throw Error("Persistent MQTT input requires a QuestDB HTTP endpoint for dedup verification.");
     this.batcher = new QuestDbIlpBatcher(
       {
         flush: async () =>
@@ -740,6 +743,13 @@ export class QuestDBWriter {
           },
         },
       );
+      if (this.requireDedupKeys) {
+        const name = tableName.replaceAll("'", "''");
+        const rows = await this.readHistoricalTarget(`SELECT "column" FROM table_columns('${name}') WHERE upsertKey`);
+        const actual = new Set(rows.map(([column]) => column));
+        if (actual.size !== measurementKeys.length || measurementKeys.some(column => !actual.has(column)))
+          throw Error(`QuestDB table ${tableName} does not have the archive measurement dedup keys`);
+      }
       this.createdTables.add(tableName);
       logger.info(`Created QuestDB table ${tableName} with dedup keys (mode=${kind})`);
     })()
@@ -812,7 +822,7 @@ export class QuestDBWriter {
       `${q("uom")} STRING`,
       `${q("foreignEventKey")} STRING`,
     ];
-    return `CREATE TABLE IF NOT EXISTS ${q(tableName)} (${cols.join(",")}) TIMESTAMP(${q("time")}) PARTITION BY DAY DEDUP UPSERT KEYS(${[q("eventId"), q("topic"), q("attribute"), q("asset"), q("objectType"), q("objectId"), q("time")].join(",")})`;
+    return `CREATE TABLE IF NOT EXISTS ${q(tableName)} (${cols.join(",")}) TIMESTAMP(${q("time")}) PARTITION BY DAY DEDUP UPSERT KEYS(${measurementKeys.map(q).join(",")})`;
   }
 
   private buildTableTableDdl(
@@ -848,7 +858,7 @@ export class QuestDBWriter {
       `${q("expiresAt")} TIMESTAMP`,
       ...mapped,
     ];
-    return `CREATE TABLE IF NOT EXISTS ${q(tableName)} (${cols.join(",")}) TIMESTAMP(${q("time")}) PARTITION BY DAY DEDUP UPSERT KEYS(${[q("eventId"), q("topic"), q("attribute"), q("asset"), q("objectType"), q("objectId"), q("time")].join(",")})`;
+    return `CREATE TABLE IF NOT EXISTS ${q(tableName)} (${cols.join(",")}) TIMESTAMP(${q("time")}) PARTITION BY DAY DEDUP UPSERT KEYS(${measurementKeys.map(q).join(",")})`;
   }
 
   private mapColumnType(colType: string): string {

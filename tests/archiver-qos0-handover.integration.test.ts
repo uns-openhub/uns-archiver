@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs/promises";
+import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -25,7 +27,7 @@ const freshStoreSdk = await import("@uns-kit/core/runtime/retained-store.js") as
 };
 const endpoint = process.env.ARCHIVER_TEST_QUESTDB;
 const mqttEndpoint = process.env.ARCHIVER_TEST_MQTT;
-const repo = fileURLToPath(new URL("..", import.meta.url));
+const repo = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const mqtt = createRequire(import.meta.resolve("@uns-kit/core"))("mqtt");
 
 test("built Archiver uses real MQTT and QuestDB during queued handover", {
@@ -33,13 +35,20 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
   timeout: 120_000, concurrency: 3,
 }, async t => {
   const cases = [
+    { fault: "durable", name: "persistent QoS 1 session survives source exit and captures the offline publication on another node" },
     { fault: "none", name: "cutover retains independent configs and recovers a frozen source" },
     { fault: "capture", name: "capture failure after source exit blocks target release" },
     { fault: "adoption", name: "adoption pause persistence failure blocks release and normal restart" },
   ] as const;
-  await Promise.all(cases.map(({ fault, name }) => t.test(name, async () => {
+  // Only an explicitly nominated, loopback-bound disposable database may be stopped.
+  const outage = process.env.ARCHIVER_TEST_STOP_QUESTDB === "oh-qos1-fixture-db";
+  const selected = outage ? cases.filter(item => item.fault === "durable") : cases;
+  await Promise.all(selected.map(({ fault, name }) => t.test(name, async () => {
     assert.equal(new URL(endpoint!).hostname, "127.0.0.1");
     assert.equal(new URL(mqttEndpoint!).hostname, "127.0.0.1");
+    const durable = fault === "durable";
+    const containers = process.env.ARCHIVER_TEST_NODE_CONTAINERS === "1";
+    const serviceHost = containers ? "host.containers.internal" : "127.0.0.1";
     const id = randomUUID().slice(0, 8);
     const prefix = `test_gap_${id}`;
     const topicRoot = `canary/archiver-gap/${id}`;
@@ -49,8 +58,10 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
     const newTable = prefix + "_new_changed_data";
     const siblingTable = prefix + "_sibling_unchanged_data";
     const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), "archiver-qos0-gap-")));
-    const retained = path.join(root, "retained");
-    await fs.mkdir(retained, { mode: 0o700 });
+    const nodeRoot = (instance: string) => path.join(root, instance === "target" ? "node-b" : "node-a");
+    const retainedRoot = (instance: string) => path.join(nodeRoot(instance), "retained");
+    for (const role of ["source", "target"])
+      await fs.mkdir(retainedRoot(role), { recursive: true, mode: 0o700 });
     const processes: ReturnType<typeof spawn>[] = [];
     const logs = new Map<ReturnType<typeof spawn>, string>();
     let sourceWrite = false;
@@ -95,15 +106,44 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
     await fs.writeFile(path.join(root, "service-token"), serviceToken, { mode: 0o600 });
     const manifest = readRetainedStoreManifest(repo);
     const pkg = JSON.parse(await fs.readFile(path.join(repo, "package.json"), "utf8"));
+    const sdkPackage = await fs.realpath(path.join(repo, "node_modules/@uns-kit/core"));
     const start = (instance: string, launchId: string, env: Record<string, string> = {}) => {
-      const child = spawn(process.execPath, [
-        path.join(repo, "tests/fixtures/archiver-process-bootstrap.mjs"), path.join(repo, "dist/index.js"),
-      ], { cwd: instance, env: {
+      const environment = {
+        UNS_CONTROLLER_NAME: path.basename(instance) === "target" ? "test-node-b" : "test-node-a",
         PATH: process.env.PATH, NODE_ENV: "test", UNS_API_JWT_SECRET: randomUUID(), UNS_ARCHIVER_TRACE: "1",
         UNS_SERVICE_TOKEN_FILE: path.join(root, "service-token"), RTT_INSTANCE_ID: path.basename(instance),
-        UNS_RETAINED_STORE_ROOT: retained, UNS_HANDOVER_LAUNCH_ID: launchId, UNS_HANDOVER_PM2_IPC: "1",
+        UNS_RETAINED_STORE_ROOT: retainedRoot(path.basename(instance)), UNS_HANDOVER_LAUNCH_ID: launchId, UNS_HANDOVER_PM2_IPC: "1",
         ...env,
-      }, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+      };
+      const entry = path.join(repo, "dist/index.js");
+      const child = containers ? containerProcess() : spawn(process.execPath, [
+        path.join(repo, "tests/fixtures/archiver-process-bootstrap.mjs"), entry,
+      ], {cwd: instance, env: environment, stdio: ["ignore", "pipe", "pipe", "ipc"]});
+      function containerProcess() {
+        const name = "archiver-test-" + launchId + "-" + randomUUID().slice(0, 6);
+        const sdkRoot = path.resolve(sdkPackage, "../..");
+        const localNode = path.dirname(instance);
+        const token = path.join(root, "service-token");
+        const attached = spawn("podman", ["run", "--pull=never", "--rm", "-i", "--name", name,
+          "--hostname", environment.UNS_CONTROLLER_NAME, "--workdir", instance,
+          "-v", repo + ":" + repo + ":ro", "-v", localNode + ":" + localNode + ":rw", "-v", token + ":" + token + ":ro",
+          ...(!sdkPackage.startsWith(repo + path.sep) ? ["-v", sdkRoot + ":" + sdkRoot + ":ro"] : []),
+          ...Object.keys(environment).filter(key => key !== "PATH").flatMap(key => ["--env", key]),
+          "docker.io/library/node:22-bookworm-slim", "node", path.join(repo, "tests/fixtures/archiver-container-ipc.mjs"), entry],
+          {env: {...process.env, ...environment}, stdio: ["pipe", "pipe", "pipe"]});
+        const peer: ReturnType<typeof spawn> = attached;
+        peer.connected = true;
+        peer.once("exit", () => { peer.connected = false; });
+        createInterface({input: attached.stdout}).on("line", line => {
+          if (line.startsWith("ARCHIVER_TEST_IPC ")) peer.emit("message", JSON.parse(line.slice("ARCHIVER_TEST_IPC ".length)));
+        });
+        peer.send = message => attached.stdin.write(JSON.stringify(message) + "\n");
+        peer.kill = (signal = "SIGTERM") => {
+          execFileSync("podman", ["kill", "--signal", String(signal), name], {stdio: "ignore"});
+          return true;
+        };
+        return peer;
+      }
       processes.push(child);
       for (const stream of [child.stdout!, child.stderr!])
         stream.on("data", bytes => logs.set(child, ((logs.get(child) ?? "") + String(bytes)).slice(-24000)));
@@ -140,26 +180,28 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
       return response.ok ? response.status : false;
     };
     const install = async (role: "source" | "target", instanceId: string = role) => {
-      const instance = path.join(root, instanceId);
+      const retained = retainedRoot(role);
+      const instance = path.join(nodeRoot(role), instanceId);
       const storeId = randomUUID();
       const store = path.join(retained, storeId);
       await fs.mkdir(instance, { mode: 0o700 });
       const configuration = {
         ...template,
-        uns: { graphql: `http://127.0.0.1:${discoveryPort}/graphql`, rest: `http://127.0.0.1:${discoveryPort}/api`,
+        uns: { graphql: `http://${serviceHost}:${discoveryPort}/graphql`, rest: `http://${serviceHost}:${discoveryPort}/api`,
           processName: `archiver-gap-${instanceId}-${id}`, instanceMode: "force", handover: false, env: "dev" },
-        infra: { host: "127.0.0.1", port: Number(new URL(mqttEndpoint!).port) },
-        archiver: { ingestQueueMaxEvents: 64, ingestConcurrency: 4, storedReplayIntervalMs: 500,
+        infra: { host: serviceHost, port: Number(new URL(mqttEndpoint!).port) },
+        archiver: { ...(durable ? { qos1Input: { clientId: "test-archiver-" + id, sessionExpirySeconds: 600 } } : {}),
+          ingestQueueMaxEvents: 64, ingestConcurrency: 4, storedReplayIntervalMs: 500,
           targetJournal: { maxBytes: 16 * 1024 ** 2, reserveBytes: 1024 ** 2 } },
         questdb: {
-          configurationString: `http::addr=127.0.0.1:${role === "source" ? sourceGatewayPort : Number(new URL(endpoint!).port)};retry_timeout=250;request_timeout=750;`,
+          configurationString: `http::addr=${serviceHost}:${role === "source" ? sourceGatewayPort : Number(new URL(endpoint!).port)};retry_timeout=250;request_timeout=750;`,
           batch: { maxRows: 16, flushIntervalMs: 20 },
           dataStorage: [
             {
-              topic: changed, tablePrefix: prefix + (role === "source" ? "_old" : "_new"), ingestMode: "append",
+              topic: changed, tablePrefix: prefix + (role === "source" ? "_old" : "_new"), ingestMode: durable ? "dedup" : "append",
               ...(role === "source" ? { dataGroups: [{ name: "changed", ingestMode: "dedup" }] } : {}),
             },
-            { topic: sibling, tablePrefix: prefix + "_sibling", ingestMode: "append" },
+            { topic: sibling, tablePrefix: prefix + "_sibling", ingestMode: durable ? "dedup" : "append" },
           ],
         },
       };
@@ -183,7 +225,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
     };
     const publish = (topic: string, group: string, value: number) => client.publishAsync(topic, JSON.stringify({
       version: "2.0.0", message: { data: { dataGroup: group, value, time: new Date(1793650000000 + value * 1000).toISOString(), uom: "kWh" } },
-    }), { qos: 0 });
+    }), { qos: durable ? 1 : 0 });
     const read = async (table: string) => {
       const response = await fetch(new URL(`/exec?query=${encodeURIComponent(`select numberValue from ${table} order by numberValue`)}`, endpoint));
       const json = await response.json() as { dataset?: [number][]; error?: string };
@@ -210,7 +252,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
       const binding = sdk.queuedHandoverBindingSchema.parse({
         protocol: 1, operationId: randomUUID(), reviewedChecksum: "b".repeat(64),
         sourceLaunchId, targetLaunchId, sourceQueueIdentity: source.identity, targetQueueIdentity: target.identity,
-        expiresAt: Date.now() + 90_000, acceptedInputLoss: true,
+        expiresAt: Date.now() + 90_000, ...(durable ? {} : { acceptedInputLoss: true }),
       });
       if (fault === "none") {
         const compatibility = await install("source", "durable-session");
@@ -238,7 +280,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
         assert.match(logs.get(incompatible) ?? "", /clean sessions without expiry/);
         assert.doesNotMatch(logs.get(incompatible) ?? "", /Connected to MQTT broker/);
       }
-      const sourceProcess = start(source.instance, sourceLaunchId);
+      let sourceProcess = start(source.instance, sourceLaunchId);
       const targetProcess = start(target.instance, targetLaunchId, {
         UNS_QUEUED_HANDOVER_ROLE: "target", UNS_QUEUED_HANDOVER_BINDING: JSON.stringify(binding),
       });
@@ -249,18 +291,48 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
       assert.equal(new ReplayControl(targetReplayFile, () => 0).hasInitialMaintenancePause(target.adoption), true);
       await run("source broker subscription acknowledged", async () => {
         const view = await status(sourceProcess, sourceLaunchId);
-        return view?.phase === "ready" && !view.reason &&
-          (logs.get(sourceProcess)?.includes("No active message received within timeout.") ?? false);
+        if (view?.phase !== "ready" || view.reason) return false;
+        if (!durable) return logs.get(sourceProcess)?.includes("No active message received within timeout.") ?? false;
+        const journal = new DatabaseSync(path.join(source.store, "events/targets/queue.sqlite"), {readOnly: true});
+        try {
+          return Boolean(journal.prepare("SELECT value FROM meta WHERE key='mqtt_input_session'").get());
+        } finally { journal.close(); }
       }, 40_000);
+      if (outage) {
+        const container = "oh-qos1-fixture-db";
+        assert.equal(execFileSync("podman", ["port", container, "9000/tcp"], {encoding:"utf8"}).trim(),
+          new URL(endpoint!).host);
+        execFileSync("podman", ["stop", "--time", "3", container]);
+        try {
+          await assert.rejects(fetch(new URL("/exec?query=select+1", endpoint), {signal: AbortSignal.timeout(2000)}));
+          await publish(changed, "changed", 1);
+          await run("admitted before active source crash", async () =>
+            (await fs.readdir(path.join(source.store, "events"))).some(file => file.endsWith(".event")) ||
+            (await status(sourceProcess, sourceLaunchId))?.queues.some((lane: any) => lane.id === "target-journal" && lane.pending > 0));
+          const died = once(sourceProcess, "exit");
+          sourceProcess.kill("SIGKILL");
+          await died;
+          await publish(changed, "changed", 2);
+          sourceProcess = start(source.instance, sourceLaunchId);
+          await run("published while active source was down received after restart", async () =>
+            (await status(sourceProcess, sourceLaunchId))?.queues.some((lane: any) => lane.id === "target-journal" && lane.pending >= 2), 40000);
+        } finally {
+          execFileSync("podman", ["start", container]);
+        }
+        await run("QuestDB back online", async () => (await fetch(new URL("/exec?query=select+1", endpoint))).ok);
+      }
       await publish(changed, "changed", 10);
       await publish(sibling, "unchanged", 11);
       const oldWork = await run("old records durably queued", async () => {
         const view = await status(sourceProcess, sourceLaunchId);
         const lane = view?.queues?.find((item: any) => item.id === "target-journal");
-        if (lane?.pending >= 2 && lane.inFlight === 0) return lane.pending;
+        if (!view.reason && lane?.pending >= (outage ? 4 : 2) && lane.inFlight === 0) return lane.pending;
         throw Error(JSON.stringify(view?.queues?.map(({ id, pending, inFlight }: any) => ({ id, pending, inFlight }))));
       });
-      const freeze = await exchange(sourceProcess, sourceLaunchId, "freeze-source", { binding });
+      const freeze = await run("source with verified queue census", async () => {
+        const response = await exchange(sourceProcess, sourceLaunchId, "freeze-source", { binding });
+        return response.reason === "progress-unknown" ? false : response;
+      });
       assert.equal(freeze.ok, true, JSON.stringify(freeze));
       const frozen = freeze.status.evidence;
       assert.equal(frozen.phase, "source-frozen");
@@ -274,8 +346,10 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
       assert.equal(capturing.phase, "target-capturing");
       await publish(changed, "changed", 20);
       await publish(sibling, "unchanged", 21);
+      // A retry of the same measurement must also converge at the sink.
+      if (durable) await publish(sibling, "unchanged", 21);
       await run("target capture fsynced", async () =>
-        (await fs.readdir(path.join(target.store, "events"))).filter(file => file.endsWith(".event")).length === 2);
+        (await fs.readdir(path.join(target.store, "events"))).filter(file => file.endsWith(".event")).length === (durable ? 4 : 2));
       assert.deepEqual(await read(newTable), []);
       assert.deepEqual(await read(siblingTable), []);
       assert.equal(new ReplayControl(targetReplayFile, () => 0).hasInitialMaintenancePause(target.adoption), true);
@@ -300,6 +374,14 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
         return view?.phase === "source-drained" && view.evidence;
       });
       assert.deepEqual(await read(newTable), []);
+      if (durable) {
+        const sourceView = await status(recovered, recoveryLaunchId);
+        assert.ok(sourceView.queues.length > 0);
+        assert.ok(sourceView.queues.every((lane: any) => lane.quality === "exact" && lane.pending === 0 && lane.inFlight === 0));
+        await run("source rows visible before target release", async () =>
+          (await read(oldTable)).length === (outage ? 3 : 1) && (await read(siblingTable)).length === 1);
+        assert.deepEqual(await read(newTable), []);
+      }
       const retired = once(recovered, "exit");
       recovered.kill("SIGTERM");
       assert.deepEqual(await retired, [0, null]);
@@ -369,15 +451,44 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
       const release = await exchange(targetProcess, targetLaunchId, "release-target", { binding, previous: drained });
       assert.equal(release.ok, true, JSON.stringify(release));
       assert.equal(release.status.evidence.phase, "target-released");
-      await run("all QuestDB rows", async () => (await read(newTable)).length === 1 && (await read(siblingTable)).length === 2);
+      await run("all QuestDB rows", async () => (await read(newTable)).length === (durable ? 2 : 1) && (await read(siblingTable)).length === 2);
       const old = await read(oldTable);
       const next = await read(newTable);
       const unchanged = await read(siblingTable);
-      assert.deepEqual(old, [10]); assert.deepEqual(next, [20]); assert.deepEqual(unchanged, [11, 21]);
+      assert.deepEqual(old, outage ? [1, 2, 10] : [10]); assert.deepEqual(next, durable ? [20, 99] : [20]); assert.deepEqual(unchanged, [11, 21]);
       assert.equal(await usesDedup(oldTable), true);
-      assert.equal(await usesDedup(newTable), false);
-      assert.equal(await usesDedup(siblingTable), false);
+      assert.equal(await usesDedup(newTable), durable);
+      assert.equal(await usesDedup(siblingTable), durable);
       assert.equal(new ReplayControl(targetReplayFile, () => 0).paused, false);
+      if (durable) {
+        await run("empty target queues", async () => {
+          const view = await status(targetProcess, targetLaunchId);
+          return view?.queues?.length && view.queues.every((lane: any) => lane.quality === "exact" && lane.pending === 0 && lane.inFlight === 0);
+        }, 40000);
+        const exited = once(targetProcess, "exit");
+        targetProcess.kill("SIGTERM");
+        assert.deepEqual(await exited, [0, null]);
+        // Resume without subscribing again. Ordered delivery on the same connection puts any
+        // outstanding measurement before this final probe. receiveMaximum=1 also includes in-flight work.
+        const probe = mqtt.connect(mqttEndpoint!, {manualConnect: true, protocolVersion: 5, clean: false,
+          clientId: "test-archiver-" + id, reconnectPeriod: 0, properties: {sessionExpiryInterval: 600, receiveMaximum: 1}});
+        const seen: string[] = [];
+        const barrier = "end-of-test-" + id;
+        probe.on("message", (_topic: string, payload: Buffer) => seen.push(payload.toString()));
+        try {
+          const connected = once(probe, "connect");
+          probe.connect();
+          assert.equal((await connected)[0].sessionPresent, true);
+          await client.publishAsync(changed, barrier, {qos: 1});
+          await run("broker backlog exhausted", () => seen.includes(barrier));
+          assert.deepEqual(seen, [barrier]);
+        } finally {
+          await probe.endAsync(false, {properties: {sessionExpiryInterval: 0}});
+        }
+        console.log(JSON.stringify({ verification: "archiver-qos1-handover", sourceRows: old, targetRows: next,
+          siblingRows: unchanged, gapPublicationReceived: next.includes(99), questdbStopped: outage, separateContainers: containers, queuesEmpty: true, brokerBacklog: 0 }));
+        return;
+      }
       console.log(JSON.stringify({
         verification: "actual-archiver-qos0-configuration-handover",
         changedGroup: "changed", unchangedGroup: "unchanged",

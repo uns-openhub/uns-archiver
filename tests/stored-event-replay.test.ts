@@ -56,6 +56,7 @@ const createReplay = (
     batchSize?: number;
     concurrency?: number;
     currentProcessId?: number;
+    exclusiveEventStore?: boolean;
     scanMaxEntries?: number;
   },
 ) => {
@@ -65,6 +66,7 @@ const createReplay = (
     eventFileExtension: ".event",
     processingExtension: ".processing",
     currentProcessId: options.currentProcessId,
+    exclusiveEventStore: options.exclusiveEventStore,
     isReady: options.ready ?? (() => true),
     isStopping: () => false,
     hasLiveHeadroom: options.headroom ?? (() => true),
@@ -642,4 +644,24 @@ test("inventory distinguishes this replay's active writer from an unresolved pro
     gate.resolve();
     await run;
   }
+});
+
+test("an exclusive store recovers a dead incarnation with the same PID and preserves current in-flight work", async t => {
+  const directories = await createWorkspace(t);
+  let entered!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const held = new Promise<void>(resolve => { finish = resolve; });
+  const replay = createReplay(directories, {currentProcessId: 1, exclusiveEventStore: true,
+    processEvent: async () => { entered(); await held; return true; }});
+  await fs.writeFile(path.join(directories.events, "old.event.1.1.processing"), JSON.stringify({id: "old"}));
+  await replay.recoverStaleProcessing();
+  assert.equal(await fs.readFile(path.join(directories.events, "old.event"), "utf8"), JSON.stringify({id: "old"}));
+  const writing = replay.run();
+  try {
+    await started;
+    await replay.recoverStaleProcessing();
+    await assert.rejects(fs.stat(path.join(directories.events, "old.event")), {code:"ENOENT"});
+  } finally { finish(); await writing; }
+  assert.equal(await replay.countQueued(), 0);
 });

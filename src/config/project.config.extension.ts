@@ -19,6 +19,10 @@ const questDbUrlSchema = z.union([
 export const projectExtrasSchema = z.object({
   archiver: z
     .object({
+      qos1Input: z.strictObject({
+        clientId: z.string().trim().min(1).max(128),
+        sessionExpirySeconds: z.number().int().min(1).max(4294967295),
+      }).optional().describe("Persistent MQTT data inlet. Use one stable broker client ID across a reviewed source and successor. Only QoS 1 publishers have broker replay protection."),
       targetJournal: z.object({
         maxBytes: z.number().int().min(1048576).max(1099511627776).optional(),
         reserveBytes: z.number().int().min(1048576).optional(),
