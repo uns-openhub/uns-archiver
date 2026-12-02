@@ -203,6 +203,18 @@ export class QuestDBWriter {
     }
   }
 
+  async historianQuery(sql: string): Promise<unknown[][]> {
+    if (!this.questDbExecConfig) throw new Error("QuestDB exec is not configured");
+    const response = await fetch(this.buildExecQueryUrl(sql), {
+      headers: this.questDbExecConfig.headers, signal: AbortSignal.timeout(10_000), redirect: "error",
+    });
+    if (!response.ok) throw new Error("QuestDB historian request failed");
+    const body = await response.json() as { dataset?: unknown[][]; ddl?: string };
+    if (body.ddl === "OK") return [];
+    if (!Array.isArray(body.dataset)) throw new Error("Invalid QuestDB historian response");
+    return body.dataset;
+  }
+
   /** Internal metadata/overlap reads built by the historical import target inspector. */
   async readHistoricalTarget(sql: string): Promise<unknown[][]> {
     if (!this.questDbExecConfig) throw new Error("QuestDB exec is not configured");

@@ -46,7 +46,7 @@ export const targetControlOperatorOperations: OperatorOperationDefinition[] =
   });
 
 /** Only call after UnsApiProxy has verified the JWT signature, expiry and path grant. */
-export function verifiedOperator(request: any): string {
+export function verifiedOperator(request: any, adminOnly = false): string {
   const bearer = request?.headers?.authorization;
   if (typeof bearer !== "string" || !bearer.startsWith("Bearer "))
     throw new TargetControlError(401, "Authentication required");
@@ -62,8 +62,8 @@ export function verifiedOperator(request: any): string {
     claims.role,
     ...(Array.isArray(claims.roles) ? claims.roles : []),
   ];
-  if (!roles.some((role) => role === "admin" || role === "operator"))
-    throw new TargetControlError(403, "Operator role required");
+  if (!roles.some((role) => role === "admin" || (!adminOnly && role === "operator")))
+    throw new TargetControlError(403, adminOnly ? "Administrator role required" : "Operator role required");
   if (typeof claims.sub !== "string" || !claims.sub || claims.sub.length > 200)
     throw new TargetControlError(403, "Operator subject required");
   return claims.sub;

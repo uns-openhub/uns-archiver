@@ -1065,3 +1065,21 @@ See [the release scope and verification](docs/release-5.2.32.md).
 For durable operator pause/resume of all queue replay during same-host
 maintenance, see [Replay maintenance](docs/replay-maintenance.md). This preserves
 the existing SQLite and file queues and uses the declared MCP operator workflow.
+
+### Five-minute historian views
+
+In Explore → History sources, open Source details for a mapped numeric signal.
+An administrator can check the table, review its name and enable five-minute
+history for all supported signals in that physical table. The archiver creates
+an incremental QuestDB view named `<table>_5m`. Repeating the request checks
+the existing definition. The view and its data belong to the QuestDB destination
+and survive archiver restarts and handovers to the same database.
+
+To provision a view from deployment configuration as well, add its exact physical
+table name to `questdb.dataStorage[].fiveMinuteTables` on the matching topic
+rule. For example, a rule with prefix `enterprise` can list
+`["enterprise_furnace_data"]`. The active archiver checks configured tables
+after observing their actual MQTT data groups and recreates a missing view.
+An interactive enable saves the exact table on the matching rule in the instance
+configuration before creating the view. A later reconciliation can retry a failed creation. Removing a name stops
+reconciliation and preserves the existing database object.
