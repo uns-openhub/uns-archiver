@@ -9,7 +9,10 @@ import {fileURLToPath} from "node:url";
 import { ReplayControl, replayControlApi, replayStatusOperations, replayCommandOperations, replayCommandOpenApiSchema } from "./replay-control.js";
 import { DurableMqttInput } from "@uns-kit/core/uns-mqtt/durable-input.js";
 import { occurrenceId, persistEventFile } from "./durable-event-file.js";
-import { targetControlApi, targetCommandOpenApiSchema, targetStatusOperatorOperations, targetControlOperatorOperations } from "./target-control-api.js";
+import { persistHistorianTable } from "./historian-config.js";
+import { HistorianViews } from "./historian-views.js";
+import { TargetControlError as HistorianControlError } from "./target-journal.js";
+import { verifiedOperator, targetControlApi, targetCommandOpenApiSchema, targetStatusOperatorOperations, targetControlOperatorOperations } from "./target-control-api.js";
 import { assertStoredQueueDrainedForHandover, createArchiverHandoverState } from "./archiver-handover-state.js";
 import { ArchiverHandoverEffects, drainArchiverHandoverWork, observeArchiverQueues, type ArchiverQueueObservation } from "./archiver-queued-handover.js";
 import { TargetStorageError } from "./target-journal.js";
@@ -1157,6 +1160,71 @@ function publishQuestDbMapping(): Promise<void> {
   })().finally(() => { mappingPublishPromise = undefined; });
   return mappingPublishPromise;
 }
+const historianViews = new HistorianViews(sql => questDbWriter.historianQuery(sql), (topic, table) => {
+  if (!activeTopicsAuthoritative || !activeTopicSet.has(topic)) return false;
+  const prefix = TopicMatcher.findTable(config, topic);
+  return Boolean(prefix && getObservedDataGroups(topic, "_data").some(group => buildQuestDbTableName(prefix, group, "_data") === table))
+    || Boolean(historicalImports?.publishedSources().some(source => source.topic === topic && source.identity === historicalTargetIdentity(topic) && source.tableName === table));
+}, () => !shuttingDown && queuedCommandsAllowed() && inputProcess?.isActive() === true);
+
+// A configured table is provisioned only after a real packet establishes its final
+// mapping. Reconcile off the ingestion path; retries also cover a restored database.
+let checkingHistorianPolicy = false;
+maintenanceInterval(async () => {
+  if (checkingHistorianPolicy || !inputProcess?.isActive() || !queuedCommandsAllowed() ||
+      !config.questdb.dataStorage.some(s => s.fiveMinuteTables?.length)) return;
+  checkingHistorianPolicy = true;
+  try {
+    const checked = new Set<string>();
+    for (const topic of activeTopics) {
+      const storage = TopicMatcher.findStorage(config, topic);
+      if (!storage?.fiveMinuteTables?.length) continue;
+      const tables = getObservedDataGroups(topic, "_data").map(group => buildQuestDbTableName(storage.tablePrefix, group, "_data"));
+      for (const source of historicalImports?.publishedSources() ?? []) {
+        if (source.topic === topic && source.identity === historicalTargetIdentity(topic)) tables.push(source.tableName);
+      }
+      for (const table of tables) {
+        if (checked.has(table) || !storage.fiveMinuteTables.includes(table)) continue;
+        checked.add(table);
+        await historianViews.inspect(topic, table, true);
+      }
+    }
+  } catch {
+    logger.warn("Configured historian view check could not complete; will retry.");
+  } finally { checkingHistorianPolicy = false; }
+}, 60_000).unref();
+
+async function historianEvent(event: any, enable: boolean) {
+  try {
+    verifiedOperator(event.req, enable);
+    if (!enable && event.req.query?.overview === "true") {
+      const owned = new Set(historicalImports?.publishedSources().filter(s => s.identity === historicalTargetIdentity(s.topic)).map(s=>s.tableName));
+      for (const topic of activeTopics) {
+        const prefix = TopicMatcher.findTable(config, topic);
+        if (prefix) for (const group of getObservedDataGroups(topic, "_data"))
+          owned.add(buildQuestDbTableName(prefix, group, "_data"));
+      }
+      const rows = await questDbWriter.historianQuery("select base_table_name,view_name,view_status,refresh_base_table_txn,base_table_txn from materialized_views()");
+      event.res.json({views: rows.filter(r=>owned.has(String(r[0])) && r[1]===r[0]+"_5m").map(r=>({
+        table:r[0],view:r[1],status:r[2]!=="valid" ? r[2] : r[3]===null || Number(r[3])<0 ? "building" : r[3]===r[4] ? "ready" : "behind"
+      }))}); return;
+    }
+    const params = enable ? event.req.body : event.req.query;
+    const topic = String(params?.topic ?? ""), table = String(params?.table ?? "");
+    const storage = TopicMatcher.findStorage(config, topic);
+    const state = await historianViews.inspect(topic, table, enable, () => {
+      if (!storage || TopicMatcher.findStorage(config, topic) !== storage)
+        throw new HistorianControlError(409, "Storage mapping changed. Check this source again.");
+      storage.fiveMinuteTables = persistHistorianTable(path.join(instanceDirectory,"config.json"),
+        ConfigFile.get().questdb, config.questdb.dataStorage.indexOf(storage), table);
+    });
+    event.res.json({...state, configured: storage?.fiveMinuteTables?.includes(table) === true});
+  } catch (error) {
+    event.res.status(error instanceof HistorianControlError ? error.status : 503)
+      .json({error: error instanceof HistorianControlError ? error.message : "QuestDB historian metadata unavailable."});
+  }
+}
+
 async function publishQuestDbMappingSnapshot() {
   if (!mqttInput || shuttingDown || !queuedCommandsAllowed()) return;
   try {
@@ -1485,6 +1553,8 @@ async function setupApiProxy() {
       };
     }
     const serviceApiInteractions = buildServiceApiInteractions(processName, {
+      historian: { topic: CONTROL_TOPIC, asset: CONTROL_ASSET, objectType: CONTROL_OBJECT_TYPE, objectId: CONTROL_OBJECT_ID, attribute: "historian", method: "GET", description: "Five-minute historian view for a mapped table.", handler: () => undefined },
+      historianEnable: { topic: CONTROL_TOPIC, asset: CONTROL_ASSET, objectType: CONTROL_OBJECT_TYPE, objectId: CONTROL_OBJECT_ID, attribute: "historian-enable", method: "POST", description: "Five-minute historian view for a mapped table.", handler: () => undefined },
       replay: {
         topic: CONTROL_TOPIC, asset: CONTROL_ASSET, objectType: CONTROL_OBJECT_TYPE,
         objectId: CONTROL_OBJECT_ID, attribute: "replay", method: "GET",
@@ -1589,6 +1659,8 @@ async function setupApiProxy() {
       serviceApiInteractions.topics.options
     );
 
+    await apiProxy.get(CONTROL_TOPIC, CONTROL_ASSET, CONTROL_OBJECT_TYPE, CONTROL_OBJECT_ID, "historian", serviceApiInteractions.historian.options);
+    await apiProxy.post(CONTROL_TOPIC, CONTROL_ASSET, CONTROL_OBJECT_TYPE, CONTROL_OBJECT_ID, "historian-enable", serviceApiInteractions.historianEnable.options);
     await publishArchiverServiceMetadata();
 
     await apiProxy.get(CONTROL_TOPIC, CONTROL_ASSET, CONTROL_OBJECT_TYPE, CONTROL_OBJECT_ID,
@@ -1667,6 +1739,7 @@ async function handleApiGetEvent(event: any) {
   const path = event?.req?.path ?? "";
   const action = (event?.req?.query?.action as string | undefined)?.toLowerCase();
   try {
+    if (path.endsWith("/historian")) { await historianEvent(event, false); return; }
     if (path.endsWith("/history-imports") && historyApi) { historyApi.get(event); return; }
     if (path.endsWith("/replay")) { replayApi.get(event); return; }
     if (path.endsWith("/targets")) { targetApi.get(event); return; }
@@ -1719,6 +1792,7 @@ async function handleImportPostEvent(event: any) {
   if (!queuedCommandsAllowed()) {
     event.res.status(409).json({ error: "Archiver control is fenced by a queued handover." }); return;
   }
+  if (event?.req?.path?.endsWith("/historian-enable")) { await historianEvent(event, true); return; }
   if (event?.req?.path?.endsWith("/history-import-control") && historyApi) { await historyApi.post(event); return; }
   if (event?.req?.path?.endsWith("/replay-control")) { replayApi.post(event); return; }
   if (event?.req?.path?.endsWith("/target-control")) { await targetApi.post(event); return; }

@@ -228,6 +228,8 @@ export const projectExtrasSchema = z.object({
               .describe(
                 "Prefix used when naming QuestDB tables for this topic",
               ),
+            fiveMinuteTables: z.array(z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]{0,119}_data$/)).max(128).optional()
+              .describe("Exact numeric data tables to provision five-minute history for after the archiver observes their mapping."),
             topic: z
               .string()
               .min(1, "questdb.dataStorage[].topic is required")

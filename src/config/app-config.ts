@@ -367,6 +367,8 @@ export interface ProjectAppConfig {
         dataStorage: {
             /** Prefix used when naming QuestDB tables for this topic */
             tablePrefix: string;
+            /** Exact numeric data tables to provision five-minute history for after the archiver observes their mapping. */
+            fiveMinuteTables?: string[] | undefined;
             /** UNS topic filter subscribed for ingestion */
             topic: string;
             /** Default ingestion mode: append (default), dedup (upsert on eventId), or window_replace. Note: QuestDB has no row-level DELETE; window_replace is implemented as soft delete (sets deleted=true for rows in the window that were not refreshed). */
