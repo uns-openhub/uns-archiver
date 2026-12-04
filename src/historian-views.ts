@@ -14,15 +14,17 @@ export class HistorianViews {
     const result = (status: TargetState["status"], reason?: string): TargetState =>
       ({table, view, status, ...(reason ? {reason} : {})});
     const base = (await this.query(`select designatedTimestamp,ttlValue from tables() where table_name='${table}'`))[0];
-    if (!base || base[0] !== "time" || base[1] !== 0) return result("incompatible","Requires a point table with designated time and no TTL.");
+    const clock = base?.[0];
+    if ((clock !== "time" && clock !== "timestamp") || base?.[1] !== 0)
+      return result("incompatible","Requires a point table with designated time or timestamp and no TTL.");
     const cols = new Map((await this.query(`select "column",type from table_columns('${table}')`)).map(row=>[row[0],row[1]]));
     if (!["DOUBLE","FLOAT","INT","LONG","SHORT","BYTE"].includes(String(cols.get("numberValue"))))
       return result("incompatible","No numeric measurement column.");
     const dimensions = ["topic","asset","objectType","objectId","attribute","fullTopic"].filter(c=>cols.has(c));
     if (!dimensions.length) return result("incompatible","Missing signal identity.");
     const unit = ["numberValue_uom","numberValue_UOM","uom","unit"].find(c=>cols.has(c));
-    const fields = ["time",...dimensions,"min(numberValue) lo","max(numberValue) hi","last(numberValue) v",
-      ...(unit ? [`last(${unit}) unit`] : []),"last(time) observed"];
+    const fields = [clock,...dimensions,"min(numberValue) lo","max(numberValue) hi","last(numberValue) v",
+      ...(unit ? [`last(${unit}) unit`] : []),`last(${clock}) observed`];
     const definition = `select ${fields.join(",")} from ${table} sample by 5m`;
     const inspect = async (): Promise<TargetState> => {
       const row = (await this.query(`select m.base_table_name,m.view_sql,m.view_status,m.refresh_base_table_txn,m.base_table_txn,
