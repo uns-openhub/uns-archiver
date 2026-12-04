@@ -1071,7 +1071,8 @@ the existing SQLite and file queues and uses the declared MCP operator workflow.
 In Explore → History sources, open Source details for a mapped numeric signal.
 An administrator can check the table, review its name and enable five-minute
 history for all supported signals in that physical table. The archiver creates
-an incremental QuestDB view named `<table>_5m`. Repeating the request checks
+an incremental QuestDB view named `<table>_5m` for tables whose designated
+timestamp column is `time` or `timestamp`. Repeating the request checks
 the existing definition. The view and its data belong to the QuestDB destination
 and survive archiver restarts and handovers to the same database.
 
