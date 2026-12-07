@@ -9,7 +9,7 @@ import {fileURLToPath} from "node:url";
 import { ReplayControl, replayControlApi, replayStatusOperations, replayCommandOperations, replayCommandOpenApiSchema } from "./replay-control.js";
 import { DurableMqttInput } from "@uns-kit/core/uns-mqtt/durable-input.js";
 import { occurrenceId, persistEventFile } from "./durable-event-file.js";
-import { persistHistorianTable } from "./historian-config.js";
+import { HistorianPolicy } from "./historian-config.js";
 import { HistorianViews } from "./historian-views.js";
 import { TargetControlError as HistorianControlError } from "./target-journal.js";
 import { verifiedOperator, targetControlApi, targetCommandOpenApiSchema, targetStatusOperatorOperations, targetControlOperatorOperations } from "./target-control-api.js";
@@ -1160,6 +1160,7 @@ function publishQuestDbMapping(): Promise<void> {
   })().finally(() => { mappingPublishPromise = undefined; });
   return mappingPublishPromise;
 }
+const historianPolicy = new HistorianPolicy(sql => questDbWriter.historianQuery(sql));
 const historianViews = new HistorianViews(sql => questDbWriter.historianQuery(sql), (topic, table) => {
   if (!activeTopicsAuthoritative || !activeTopicSet.has(topic)) return false;
   const prefix = TopicMatcher.findTable(config, topic);
@@ -1171,20 +1172,24 @@ const historianViews = new HistorianViews(sql => questDbWriter.historianQuery(sq
 // mapping. Reconcile off the ingestion path; retries also cover a restored database.
 let checkingHistorianPolicy = false;
 maintenanceInterval(async () => {
-  if (checkingHistorianPolicy || !inputProcess?.isActive() || !queuedCommandsAllowed() ||
-      !config.questdb.dataStorage.some(s => s.fiveMinuteTables?.length)) return;
+  if (checkingHistorianPolicy || !inputProcess?.isActive() || !queuedCommandsAllowed()) return;
   checkingHistorianPolicy = true;
   try {
+    await historianPolicy.refresh(config.questdb.dataStorage);
+    const selections = new Map(config.questdb.dataStorage.map(rule => [rule, historianPolicy.tables(rule)]));
+    if (![...selections.values()].some(tables => tables.size)) return;
     const checked = new Set<string>();
     for (const topic of activeTopics) {
       const storage = TopicMatcher.findStorage(config, topic);
-      if (!storage?.fiveMinuteTables?.length) continue;
+      if (!storage) continue;
+      const configured = selections.get(storage);
+      if (!configured?.size) continue;
       const tables = getObservedDataGroups(topic, "_data").map(group => buildQuestDbTableName(storage.tablePrefix, group, "_data"));
       for (const source of historicalImports?.publishedSources() ?? []) {
         if (source.topic === topic && source.identity === historicalTargetIdentity(topic)) tables.push(source.tableName);
       }
       for (const table of tables) {
-        if (checked.has(table) || !storage.fiveMinuteTables.includes(table)) continue;
+        if (checked.has(table) || !configured.has(table)) continue;
         checked.add(table);
         await historianViews.inspect(topic, table, true);
       }
@@ -1212,13 +1217,14 @@ async function historianEvent(event: any, enable: boolean) {
     const params = enable ? event.req.body : event.req.query;
     const topic = String(params?.topic ?? ""), table = String(params?.table ?? "");
     const storage = TopicMatcher.findStorage(config, topic);
-    const state = await historianViews.inspect(topic, table, enable, () => {
+    if (!enable && storage) await historianPolicy.refresh(config.questdb.dataStorage);
+    const state = await historianViews.inspect(topic, table, enable, async () => {
       if (!storage || TopicMatcher.findStorage(config, topic) !== storage)
         throw new HistorianControlError(409, "Storage mapping changed. Check this source again.");
-      storage.fiveMinuteTables = persistHistorianTable(path.join(instanceDirectory,"config.json"),
-        ConfigFile.get().questdb, config.questdb.dataStorage.indexOf(storage), table);
+      await historianPolicy.enable(storage, table, () => !shuttingDown && queuedCommandsAllowed() &&
+        inputProcess?.isActive() === true && TopicMatcher.findStorage(config, topic) === storage);
     });
-    event.res.json({...state, configured: storage?.fiveMinuteTables?.includes(table) === true});
+    event.res.json({...state, configured: !!storage && historianPolicy.tables(storage).has(table)});
   } catch (error) {
     event.res.status(error instanceof HistorianControlError ? error.status : 503)
       .json({error: error instanceof HistorianControlError ? error.message : "QuestDB historian metadata unavailable."});

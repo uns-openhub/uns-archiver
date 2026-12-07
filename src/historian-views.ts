@@ -7,7 +7,7 @@ export class HistorianViews {
   constructor(private readonly query: Query, private readonly owns: (topic: string, table: string) => boolean,
     private readonly active: () => boolean) {}
 
-  async inspect(topic: string, table: string, enable = false, persist?: () => void): Promise<TargetState> {
+  async inspect(topic: string, table: string, enable = false, persist?: () => void | Promise<void>): Promise<TargetState> {
     if (!/^[a-zA-Z_][a-zA-Z0-9_]{0,119}_data$/.test(table) || !this.owns(topic, table))
       throw new TargetControlError(404, "This signal and table are not mapped by this archiver.");
     const view = table + "_5m";
@@ -46,7 +46,8 @@ export class HistorianViews {
     const state = await inspect();
     if (!enable || state.status === "incompatible") return state;
     if (!this.active() || !this.owns(topic,table)) throw new TargetControlError(409,"The active archiver or its target mapping changed.");
-    persist?.();
+    await persist?.();
+    if (!this.active() || !this.owns(topic, table)) throw new TargetControlError(409, "The active archiver or its target mapping changed.");
     if (state.status !== "available") return state;
     await this.query(`create materialized view if not exists ${view} as (${definition}) partition by day`);
     return inspect();
