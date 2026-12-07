@@ -1,6 +1,6 @@
 {
   "name": "uns-archiver",
-  "version": "5.2.39",
+  "version": "5.2.40",
   "description": "UNS OpenHub add-on that archives UNS data and table packets to QuestDB.",
   "private": true,
   "license": "MIT",
@@ -24,8 +24,14 @@
       "protocolVersion": 2
     },
     "queuedHandoverOverride": {
-      "whenPresent": ["archiver", "qos1Input"],
-      "capability": { "protocolVersion": 1, "inputBoundary": "durable-replay-v1" }
+      "whenPresent": [
+        "archiver",
+        "qos1Input"
+      ],
+      "capability": {
+        "protocolVersion": 1,
+        "inputBoundary": "durable-replay-v1"
+      }
     },
     "queuedHandover": {
       "protocolVersion": 1,
