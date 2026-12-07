@@ -1073,7 +1073,8 @@ An administrator can check the table, review its name and enable five-minute
 history for all supported signals in that physical table. The archiver creates
 an incremental QuestDB view named `<table>_5m` for tables whose designated
 timestamp column is `time` or `timestamp`. Repeating the request checks
-the existing definition. The view and its data belong to the QuestDB destination
+the existing definition. New views also store the sum and count of non-null measurements
+for weighted averages. Existing views remain usable for Last, Min and Max. The view and its data belong to the QuestDB destination
 and survive archiver restarts and handovers to the same database.
 
 To provision a view from deployment configuration as well, add its exact physical

@@ -25,7 +25,9 @@ export class HistorianViews {
     const unit = ["numberValue_uom","numberValue_UOM","uom","unit"].find(c=>cols.has(c));
     const fields = [clock,...dimensions,"min(numberValue) lo","max(numberValue) hi","last(numberValue) v",
       ...(unit ? [`last(${unit}) unit`] : []),`last(${clock}) observed`];
-    const definition = `select ${fields.join(",")} from ${table} sample by 5m`;
+    const select = (projection: string[]) => `select ${projection.join(",")} from ${table} sample by 5m`;
+    const legacyDefinition = select(fields);
+    const definition = select([...fields, "sum(cast(numberValue as double)) value_sum", "count(numberValue) value_count"]);
     const inspect = async (): Promise<TargetState> => {
       const row = (await this.query(`select m.base_table_name,m.view_sql,m.view_status,m.refresh_base_table_txn,m.base_table_txn,
         m.refresh_limit,v.ttlValue,w.suspended,w.writerTxn,w.sequencerTxn from materialized_views() m
@@ -35,7 +37,8 @@ export class HistorianViews {
         return exists ? result("incompatible","The view name is already in use.") : result("available");
       }
       const normalize = (s: unknown) => String(s).trim().replace(/\s+/g," ").replace(/\s*([(),])\s*/g,"$1").toLowerCase();
-      if (row[0]!==table || normalize(row[1])!==normalize(definition) || row[5]!==0 || row[6]!==0 || row[7] || row[2]==="invalid")
+      const matches = [definition, legacyDefinition].some(candidate => normalize(row[1]) === normalize(candidate));
+      if (row[0]!==table || !matches || row[5]!==0 || row[6]!==0 || row[7] || row[2]==="invalid")
         return result("incompatible","Check the existing view definition, retention and refresh status.");
       if (row[3]==null || Number(row[3])<0) return result("building");
       return result(row[2]==="valid" && row[3]===row[4] && row[8]===row[9] ? "ready" : "behind");

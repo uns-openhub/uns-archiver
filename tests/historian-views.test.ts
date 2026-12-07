@@ -32,7 +32,7 @@ test("historian materializes the designated clock and recognizes the matching de
       if (sql.startsWith("select m.base_table_name"))
         return definition ? [["pilot_data", definition, "valid", 5, 5, 0, 0, false, 1, 1]] : [];
       if (sql.startsWith("create materialized view")) {
-        const expected = `select ${clock},topic,min(numberValue) lo,max(numberValue) hi,last(numberValue) v,last(${clock}) observed from pilot_data sample by 5m`;
+        const expected = `select ${clock},topic,min(numberValue) lo,max(numberValue) hi,last(numberValue) v,last(${clock}) observed,sum(cast(numberValue as double)) value_sum,count(numberValue) value_count from pilot_data sample by 5m`;
         assert.equal(sql, `create materialized view if not exists pilot_data_5m as (${expected}) partition by day`);
         assert.equal(definition, undefined);
         definition = expected;
@@ -52,4 +52,15 @@ test("historian excludes unsupported clocks and retained tables before preparing
     }, () => true, () => true);
     assert.equal((await views.inspect("signal", "pilot_data", true)).status, "incompatible");
   }
+});
+
+test("enabling a legacy view preserves it and leaves Avg to the base table", async () => {
+  const definition = "select time,topic,min(numberValue) lo,max(numberValue) hi,last(numberValue) v,last(time) observed from pilot_data sample by 5m";
+  const views = new HistorianViews(async sql => {
+    if (sql.startsWith("select designated")) return [["time", 0]];
+    if (sql.startsWith('select "column"')) return [["topic", "SYMBOL"], ["numberValue", "DOUBLE"]];
+    assert.ok(sql.startsWith("select m.base_table_name"));
+    return [["pilot_data", definition, "valid", 5, 5, 0, 0, false, 1, 1]];
+  }, () => true, () => true);
+  assert.equal((await views.inspect("signal", "pilot_data", true)).status, "ready");
 });
