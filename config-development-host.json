@@ -5,6 +5,7 @@
     "processName": "uns-archiver",
     "instanceMode": "handover",
     "handover": true,
+    "handoverProtocol": "correlated-v2",
     "jwksWellKnownUrl": "http://localhost:3200/api/.well-known/jwks.json",
     "kidWellKnownUrl": "http://localhost:3200/api/.well-known/kid",
     "supervisor": {

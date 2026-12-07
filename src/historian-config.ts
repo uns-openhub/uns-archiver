@@ -1,43 +1,76 @@
-import { closeSync, fchmodSync, fchownSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-import { randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import { createHash } from "node:crypto";
 import { TargetControlError } from "./target-journal.js";
 
 type Rule = { topic: string; tablePrefix: string; fiveMinuteTables?: string[] };
-type Destination = { dataStorage: Rule[]; [key:string]: unknown };
-const routing = (q: Destination) => ({...q, dataStorage:q.dataStorage.map(({fiveMinuteTables: _, ...rule}) => rule)});
+type Query = (sql: string) => Promise<unknown[][]>;
+const relation = "uns_archiver_historian_policy_v1";
+const identifier = /^[a-zA-Z_][a-zA-Z0-9_]{0,119}_data$/;
+const ruleKey = (rule: Rule) => createHash("sha256").update(JSON.stringify([rule.topic, rule.tablePrefix])).digest("hex");
 
-/** Modify the raw instance configuration. Resolved credentials never enter the file. */
-export function persistHistorianTable(file: string, loaded: Destination, index: number, table: string): string[] {
-  const stat = lstatSync(file);
-  if (!stat.isFile() || stat.nlink !== 1) throw new TargetControlError(409,"The instance configuration is not an editable regular file.");
-  const original = readFileSync(file, "utf8");
-  const document = JSON.parse(original);
-  if (!Array.isArray(document.questdb?.dataStorage) || !isDeepStrictEqual(routing(document.questdb), routing(loaded)))
-    throw new TargetControlError(409,"QuestDB configuration changed. Reload the archiver configuration and retry.");
-  const rule = document.questdb.dataStorage[index] as Rule | undefined;
-  if (!rule) throw new TargetControlError(409,"The storage rule changed.");
-  const tables = rule.fiveMinuteTables ?? [];
-  if (!Array.isArray(tables) || !tables.every(t => typeof t === "string")) throw new TargetControlError(409,"Invalid five-minute table policy.");
-  if (tables.includes(table)) return tables;
-  if (tables.length >= 128) throw new TargetControlError(409,"The storage rule already has 128 five-minute tables.");
-  rule.fiveMinuteTables = [...tables,table];
-  const temporary = file + "." + randomUUID() + ".tmp";
-  const fd = openSync(temporary,"wx",0o600);
-  try {
-    try {
-      writeFileSync(fd,JSON.stringify(document,null,2)+"\n");
-      const tmp = fstatSync(fd);
-      if (tmp.uid !== stat.uid || tmp.gid !== stat.gid) fchownSync(fd,stat.uid,stat.gid);
-      fchmodSync(fd,stat.mode & 0o777); fsyncSync(fd);
-    } finally { closeSync(fd); }
-    const current = lstatSync(file);
-    if (current.ino !== stat.ino || current.dev !== stat.dev || readFileSync(file,"utf8") !== original)
-      throw new TargetControlError(409,"Configuration changed during save. Please retry.");
-    renameSync(temporary,file);
-    const dir = openSync(dirname(file),"r");
-    try { fsyncSync(dir); } finally { closeSync(dir); }
-  } finally { try { unlinkSync(temporary); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; } }
-  return rule.fiveMinuteTables;
+/** Desired views follow their database across independent queues and controller moves. */
+export class HistorianPolicy {
+  private selections = new Map<string, Set<string>>();
+  private serial: Promise<void> = Promise.resolve();
+  constructor(private query: Query) {}
+
+  tables(rule: Rule): Set<string> {
+    return new Set([...(rule.fiveMinuteTables ?? []), ...(this.selections.get(ruleKey(rule)) ?? [])]);
+  }
+
+  private exclusive(work: () => Promise<void>) {
+    const next = this.serial.then(work);
+    this.serial = next.catch(() => {});
+    return next;
+  }
+
+  private async read(rules: readonly Rule[]) {
+    const next = new Map<string, Set<string>>();
+    if (rules.length && (await this.query(`select table_name from tables() where table_name='${relation}'`)).length) {
+      const keys = [...new Set(rules.map(ruleKey))];
+      // Only fixed-length SHA-256 digests enter the filter.
+      const rows = await this.query(`select distinct rule_key,base_table from ${relation} where rule_key in (${keys.map(k => "'" + k + "'").join(",")}) limit ${128 * keys.length + 1}`);
+      for (const [key, table] of rows) {
+        if (typeof key !== "string" || typeof table !== "string" || !identifier.test(table))
+          throw new TargetControlError(409, "Invalid stored historian policy.");
+        const list = next.get(key) ?? new Set<string>();
+        list.add(table);
+        if (list.size > 128) throw new TargetControlError(409, "Invalid stored historian policy.");
+        next.set(key, list);
+      }
+    }
+    return next;
+  }
+
+  refresh(rules: readonly Rule[]) {
+    return this.exclusive(async () => { this.selections = await this.read(rules); });
+  }
+
+  enable(rule: Rule, table: string, stillOwned: () => boolean) {
+    return this.exclusive(async () => {
+      if (!identifier.test(table) || !stillOwned()) throw new TargetControlError(409, "Storage mapping changed.");
+      if (rule.fiveMinuteTables?.includes(table)) return;
+      const key = ruleKey(rule);
+      await this.query(`create table if not exists ${relation} (created timestamp, rule_key symbol, base_table symbol) timestamp(created) partition by year WAL dedup upsert keys(created,rule_key,base_table)`);
+      const stored = (await this.read([rule])).get(key) ?? new Set<string>();
+      if (!stored.has(table)) {
+        if (new Set([...(rule.fiveMinuteTables ?? []), ...stored]).size >= 128)
+          throw new TargetControlError(409, "The storage rule already has 128 five-minute tables.");
+        if (!stillOwned()) throw new TargetControlError(409, "Storage mapping changed.");
+        // A fixed timestamp makes concurrent retries the same durable WAL key.
+        await this.query(`insert into ${relation} values (0,'${key}','${table}')`);
+        // WAL acceptance can precede visibility. Confirm the selection before reporting success
+        // or letting a second request check the rule limit against stale rows.
+        const until = Date.now() + 2500;
+        for (;;) {
+          const visible = await this.query(`select base_table from ${relation} where rule_key='${key}' and base_table='${table}' limit 1`);
+          if (visible[0]?.[0] === table) break;
+          if (Date.now() >= until) throw new TargetControlError(503, "Historian policy was submitted. Check the view status before retrying.");
+          await delay(50);
+        }
+        stored.add(table);
+      }
+      this.selections.set(key, stored);
+    });
+  }
 }

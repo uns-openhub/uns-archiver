@@ -1082,6 +1082,33 @@ table name to `questdb.dataStorage[].fiveMinuteTables` on the matching topic
 rule. For example, a rule with prefix `enterprise` can list
 `["enterprise_furnace_data"]`. The active archiver checks configured tables
 after observing their actual MQTT data groups and recreates a missing view.
-An interactive enable saves the exact table on the matching rule in the instance
-configuration before creating the view. A later reconciliation can retry a failed creation. Removing a name stops
-reconciliation and preserves the existing database object.
+Explore saves interactive selections in the destination QuestDB table
+`uns_archiver_historian_policy_v1`. Its keys identify the topic filter, table
+prefix and physical table. The running instance retains its approved
+configuration checksum. A successor with the same database and matching storage
+rule reads the selection and retries view creation after observing the mapping.
+Include this metadata table in the QuestDB backup. The Controller archive carries
+any selections declared in `config.json`.
+
+#### Reconciling an existing 5.2.39 retained-store preparation
+
+Use this procedure for a locally prepared 5.2.39 source whose historian action
+already appended table names to its approved configuration. Prepare an independent
+successor with the full current QuestDB settings first. On the owning Controller,
+pause concurrent configuration editing, historian enable requests and lifecycle
+changes for these two instances throughout the review and apply. Ingestion may
+continue. Run the new script using the candidate Archiver dependencies:
+
+```sh
+node scripts/reconcile-historian-5.2.39.mjs "$SOURCE_INSTANCE" "$SUCCESSOR_INSTANCE"
+node scripts/reconcile-historian-5.2.39.mjs "$SOURCE_INSTANCE" "$SUCCESSOR_INSTANCE" --apply "$REVIEW_SHA256"
+```
+
+The preview checks both original preparation records, the current store owners,
+the entire approved source configuration and the successor's exact selection.
+Apply restores only the appended source settings to their approved values and
+rereads the result. The successor retains the selected tables. Retry after an
+interruption starts with a new preview. Review the normal handover in Controller
+afterward. A running source that was launched without `correlated-v2` requires
+its supported queued handover procedure or a separately planned restart to adopt
+the new launch protocol.
