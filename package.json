@@ -24,14 +24,8 @@
       "protocolVersion": 2
     },
     "queuedHandoverOverride": {
-      "whenPresent": [
-        "archiver",
-        "qos1Input"
-      ],
-      "capability": {
-        "protocolVersion": 1,
-        "inputBoundary": "durable-replay-v1"
-      }
+      "whenPresent": ["archiver", "qos1Input"],
+      "capability": { "protocolVersion": 1, "inputBoundary": "durable-replay-v1" }
     },
     "queuedHandover": {
       "protocolVersion": 1,
