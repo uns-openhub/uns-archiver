@@ -1,6 +1,7 @@
 {
   "protocol": 1,
   "format": "uns-archiver-queue-v1",
+  "retirement": "drained-queue-v1",
   "resources": [
     {
       "id": "events",
