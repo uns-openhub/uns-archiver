@@ -111,6 +111,7 @@ type QueuedGapAdapter = {
   };
   recoverSourceInput?: (checkpoint: string) => Promise<string>;
   drainApplication?: () => Promise<void>;
+  fenceDrainedSource?: () => Promise<void>;
   assertTargetEffectsHeld?: () => void;
   assertTargetReleaseReady?: () => void;
   releaseTargetEffects?: () => Promise<void>;
@@ -152,6 +153,7 @@ if (!queuedTarget && !queuedRecovery && priorQueued &&
 const queuedHandoverEffects = new ArchiverHandoverEffects(!!queuedTarget);
 let queuedSourceClosing = !!queuedRecovery;
 let queuedSourceClosed = false;
+let queuedSourceWriteFenced = false;
 let queuedAcceptanceFailed = false;
 let queuedActivationAcknowledged = false;
 const retainedLease=retainedStore.binding ? openRetainedStoreLease(retainedStore.binding) : undefined;
@@ -307,7 +309,7 @@ function maintenanceInterval(work: () => unknown, milliseconds: number) {
   return timer;
 }
 let inputProcess: UnsProxyProcess | undefined;
-const archiverCanWrite = () => queuedHandoverEffects.canWrite &&
+const archiverCanWrite = () => !queuedSourceWriteFenced && queuedHandoverEffects.canWrite &&
   (queuedSourceClosed || inputProcess?.isActive() === true);
 const queuedCommandsAllowed = () => !queuedSourceClosing && queuedHandoverEffects.canWrite &&
   (!queuedTarget || inputProcess?.isActive() === true);
@@ -1488,6 +1490,12 @@ async function registerQueuedArchiver() {
         // A clean bounded pass may leave a known backlog for SDK reconciliation.
         if (!(error instanceof Error) || !["TimeoutError", "AbortError"].includes(error.name)) throw error;
       }
+    },
+    async fenceDrainedSource() {
+      if (!queuedSourceClosing || !queuedSourceClosed || queuedApplicationObservations().some(
+        lane => lane.quality !== "exact" || lane.pending !== 0 || lane.inFlight !== 0,
+      )) throw Error("Archiver cannot fence a source with unconfirmed work.");
+      queuedSourceWriteFenced = true;
     },
     async releaseTargetEffects() {
       assertTargetReleaseReady();
