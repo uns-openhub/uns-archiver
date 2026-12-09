@@ -49,8 +49,8 @@
   },
   "dependencies": {
     "@questdb/nodejs-client": "^4.2.0",
-    "@uns-kit/api": "3.0.62",
-    "@uns-kit/core": "3.0.62",
+    "@uns-kit/api": "3.0.63",
+    "@uns-kit/core": "3.0.63",
     "dotenv": "^17.4.2",
     "graphql": "^17.0.2",
     "graphql-request": "^7.4.0",

@@ -1870,6 +1870,9 @@ async function subscribeToTopics(topics: string[]) {
           const event = {topic, message, _archiverOccurrenceId: randomUUID()};
           saveEventToFileSync(event, event._archiverOccurrenceId);
         },
+        onSubscriptions(subscriptions) {
+          unsProxyProcess.reportMqttSubscriptions("unsArchiverDurableInput", subscriptions);
+        },
         onReady(ready) {
           if (ready) targetJournal.confirmInputSession(durableReceiver!.checkpoint);
           inputSubscriptionsConfirmed = ready;
