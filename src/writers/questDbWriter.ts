@@ -53,7 +53,8 @@ const parseHttpExecConfig = (configurationString: string | undefined): QuestDbEx
   return { url: `${protocol}://${addr}/exec`, headers };
 };
 
-const measurementKeys = ["eventId", "topic", "attribute", "asset", "objectType", "objectId", "time"];
+const measurementIdentityColumns = ["eventId", "topic", "attribute", "asset", "objectType", "objectId"];
+const newTableMeasurementKeys = [...measurementIdentityColumns, "time"];
 type IngestMode = "append" | "dedup" | "window_replace" | undefined;
 
 export type QuestDbDependencyHealth = {
@@ -126,10 +127,9 @@ export class QuestDBWriter {
     private readonly questDbOutput: Sender,
     configurationString?: string,
     batchConfig?: QuestDbBatchConfig,
-    private readonly requireDedupKeys = false,
+    private readonly verifyDedupKeys = false,
   ) {
     this.questDbExecConfig = parseHttpExecConfig(configurationString);
-    if (requireDedupKeys && !this.questDbExecConfig) throw Error("Persistent MQTT input requires a QuestDB HTTP endpoint for dedup verification.");
     this.batcher = new QuestDbIlpBatcher(
       {
         flush: async () =>
@@ -723,8 +723,11 @@ export class QuestDBWriter {
     kind: "data" | "table",
     columns?: CanonicalTableColumnEntry[],
   ): Promise<void> {
-    if (!this.questDbExecConfig) return;
     if (ingestMode !== "dedup" && ingestMode !== "window_replace") return;
+    if (!this.questDbExecConfig) {
+      if (this.verifyDedupKeys) throw Error("Deduplicated QuestDB writes with persistent MQTT input require an HTTP endpoint.");
+      return;
+    }
     const execHeaders = this.questDbExecConfig.headers;
     if (this.createdTables.has(tableName)) return;
     if (this.creatingTables.has(tableName)) {
@@ -755,11 +758,13 @@ export class QuestDBWriter {
           },
         },
       );
-      if (this.requireDedupKeys) {
+      if (this.verifyDedupKeys) {
         const name = tableName.replaceAll("'", "''");
-        const rows = await this.readHistoricalTarget(`SELECT "column" FROM table_columns('${name}') WHERE upsertKey`);
+        const rows = await this.readHistoricalTarget(`SELECT "column", designated FROM table_columns('${name}') WHERE upsertKey`);
         const actual = new Set(rows.map(([column]) => column));
-        if (actual.size !== measurementKeys.length || measurementKeys.some(column => !actual.has(column)))
+        const designated = rows.filter(([, isDesignated]) => isDesignated === true);
+        if (designated.length !== 1 || measurementIdentityColumns.includes(String(designated[0][0])) ||
+            actual.size !== newTableMeasurementKeys.length || measurementIdentityColumns.some(column => !actual.has(column)))
           throw Error(`QuestDB table ${tableName} does not have the archive measurement dedup keys`);
       }
       this.createdTables.add(tableName);
@@ -834,7 +839,7 @@ export class QuestDBWriter {
       `${q("uom")} STRING`,
       `${q("foreignEventKey")} STRING`,
     ];
-    return `CREATE TABLE IF NOT EXISTS ${q(tableName)} (${cols.join(",")}) TIMESTAMP(${q("time")}) PARTITION BY DAY DEDUP UPSERT KEYS(${measurementKeys.map(q).join(",")})`;
+    return `CREATE TABLE IF NOT EXISTS ${q(tableName)} (${cols.join(",")}) TIMESTAMP(${q("time")}) PARTITION BY DAY DEDUP UPSERT KEYS(${newTableMeasurementKeys.map(q).join(",")})`;
   }
 
   private buildTableTableDdl(
@@ -870,7 +875,7 @@ export class QuestDBWriter {
       `${q("expiresAt")} TIMESTAMP`,
       ...mapped,
     ];
-    return `CREATE TABLE IF NOT EXISTS ${q(tableName)} (${cols.join(",")}) TIMESTAMP(${q("time")}) PARTITION BY DAY DEDUP UPSERT KEYS(${measurementKeys.map(q).join(",")})`;
+    return `CREATE TABLE IF NOT EXISTS ${q(tableName)} (${cols.join(",")}) TIMESTAMP(${q("time")}) PARTITION BY DAY DEDUP UPSERT KEYS(${newTableMeasurementKeys.map(q).join(",")})`;
   }
 
   private mapColumnType(colType: string): string {

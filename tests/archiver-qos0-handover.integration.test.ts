@@ -201,7 +201,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
               topic: changed, tablePrefix: prefix + (role === "source" ? "_old" : "_new"), ingestMode: durable ? "dedup" : "append",
               ...(role === "source" ? { dataGroups: [{ name: "changed", ingestMode: "dedup" }] } : {}),
             },
-            { topic: sibling, tablePrefix: prefix + "_sibling", ingestMode: durable ? "dedup" : "append" },
+            { topic: sibling, tablePrefix: prefix + "_sibling", ingestMode: "append" },
           ],
         },
       };
@@ -458,7 +458,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
       assert.deepEqual(old, outage ? [1, 2, 10] : [10]); assert.deepEqual(next, durable ? [20, 99] : [20]); assert.deepEqual(unchanged, [11, 21]);
       assert.equal(await usesDedup(oldTable), true);
       assert.equal(await usesDedup(newTable), durable);
-      assert.equal(await usesDedup(siblingTable), durable);
+      assert.equal(await usesDedup(siblingTable), false);
       assert.equal(new ReplayControl(targetReplayFile, () => 0).paused, false);
       if (durable) {
         await run("empty target queues", async () => {

@@ -322,3 +322,31 @@ test("legacy batch hint reaches both data and table submissions and still waits 
   assert.equal(writer.getBatchDiagnostics().config.flushIntervalMs, 1000);
   await writer.close();
 });
+
+
+test("durable input accepts append writes and validates dedup against the designated timestamp", async (t) => {
+  const identity = ["eventId", "topic", "attribute", "asset", "objectType", "objectId"];
+  const queries: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL) => {
+    const query = new URL(input).searchParams.get("query") ?? "";
+    queries.push(query);
+    if (query.startsWith("CREATE TABLE IF NOT EXISTS")) return new Response();
+    const dataset = identity.map(name => [name, false]);
+    dataset.push(["received_at", !query.includes("wrong_timestamp")]);
+    return Response.json({ dataset });
+  });
+  const sender = new FakeQuestDbSender();
+  const writer = new QuestDBWriter(sender as unknown as Sender, "http::addr=127.0.0.1:9000;", { maxRows: 1 }, true);
+  const packet = {
+    version: "2.0.0",
+    message: { table: { time: "2026-07-19T12:00:00.000Z", eventId: "stable-1", columns: { energy: { type: "double", value: 42 } } } },
+  } as Parameters<QuestDBWriter["writeUnsPacket"]>[0];
+  const topic = "plant/line-1/equipment/main/measurements";
+  await writer.writeUnsPacket(packet, "append_only", topic, undefined, "append");
+  assert.deepEqual(queries, []);
+  await writer.writeUnsPacket(packet, "deduplicated", topic, undefined, "dedup");
+  assert.match(queries.at(-1) ?? "", /SELECT "column", designated FROM table_columns/);
+  assert.deepEqual(sender.calls.filter(([method]) => method === "table"), [["table", "append_only_table"], ["table", "deduplicated_table"]]);
+  await assert.rejects(writer.writeUnsPacket(packet, "wrong_timestamp", topic, undefined, "dedup"), /does not have the archive measurement dedup keys/);
+  assert.equal(sender.calls.filter(([method]) => method === "table").length, 2);
+});

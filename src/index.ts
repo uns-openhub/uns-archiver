@@ -265,18 +265,6 @@ if (queuedTarget && !persistentInput && !queuedTarget.acceptedInputLoss)
   throw Error("Archive MQTT handover input policy differs from the reviewed binding.");
 if (persistentInput && config.uns.handover !== false)
   throw Error("Persistent archive input requires exclusive ownership; disable legacy RAM handover and use queued handover.");
-function validateDurableDestinations(current: typeof config) {
-  if (!current.archiver?.qos1Input) return;
-  for (const storage of current.questdb.dataStorage) {
-    for (const dataGroup of [undefined, ...(storage.dataGroups ?? []).map(group => group.name)]) {
-      for (const kind of ["data", "table"]) {
-        if (resolveIngestMode(storage, {message: { [kind]: {dataGroup} }}) !== "dedup")
-          throw Error("Persistent archive input requires dedup ingestion for all destination mappings.");
-      }
-    }
-  }
-}
-validateDurableDestinations(config);
 let durableReceiver: DurableMqttInput | undefined;
 const queuedMqttChannelsCompatible = [resolveMqttChannel(config.infra), resolveMqttChannel(config.infra, config.input)]
   .every(channel => !channel.clientId && channel.clean !== false && (channel.properties?.sessionExpiryInterval ?? 0) === 0);
@@ -1113,7 +1101,6 @@ async function reloadConfig(): Promise<{ dataStorageChanged: boolean; identitySu
       resolveMqttChannel(item.infra, item.input), minimizeSubscriptionFilters(item.questdb.dataStorage.map(row => row.topic)).sort()]);
     if (inputPlan(previous) !== inputPlan(updated))
       throw Error("Persistent input connection and subscription changes require a reviewed restart.");
-    validateDurableDestinations(updated);
   }
   config = updated;
   refreshArchiverRuntimeSettings();
