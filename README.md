@@ -554,11 +554,14 @@ For a new logical archive consumer, configure its dedicated telemetry subscriber
 
 Merge these fields into the instance configuration. Choose a client ID unique to the
 logical archive subscription and use it on both sides of an ordered handover.
-Configure each effective QuestDB data and table mapping with `ingestMode: "dedup"`
-and an HTTP QuestDB endpoint. The writer checks existing tables' measurement keys
-before submitting rows. Distinct observations with identical topic, dimensions and
-timestamp need distinct stable `eventId` values. Retries must keep the original
-identity, timestamp and destination to converge to the same row.
+Choose the ingestion mode per mapping or data group. Append mode works with
+durable MQTT input and can persist duplicates after a redelivery or an ambiguous
+write acknowledgement. For streams that require deduplication, use
+`ingestMode: "dedup"` and an HTTP QuestDB endpoint. The writer checks the
+existing table's keys using its designated timestamp column. Distinct observations
+with identical topic, dimensions and timestamp need distinct stable `eventId`
+values. Retries must keep the original identity, timestamp and destination to
+converge to the same row.
 
 Publish measurements with QoS 1 and configure a persistent MQTT 5 broker with
 sufficient offline queue capacity and session lifetime. A matching UNS data or

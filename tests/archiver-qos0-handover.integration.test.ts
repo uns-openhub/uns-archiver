@@ -201,7 +201,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
               topic: changed, tablePrefix: prefix + (role === "source" ? "_old" : "_new"), ingestMode: durable ? "dedup" : "append",
               ...(role === "source" ? { dataGroups: [{ name: "changed", ingestMode: "dedup" }] } : {}),
             },
-            { topic: sibling, tablePrefix: prefix + "_sibling", ingestMode: durable ? "dedup" : "append" },
+            { topic: sibling, tablePrefix: prefix + "_sibling", ingestMode: "append" },
           ],
         },
       };
@@ -224,7 +224,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
       return { instance, store, adoption: binding.operationId, identity: sdk!.queuedHandoverRetainedStoreIdentity(binding) };
     };
     const publish = (topic: string, group: string, value: number) => client.publishAsync(topic, JSON.stringify({
-      version: "2.0.0", message: { data: { dataGroup: group, value, time: new Date(1793650000000 + value * 1000).toISOString(), uom: "kWh" } },
+      version: "2.0.0", message: { data: { dataGroup: group, eventId: group + "-" + value, value, time: new Date(1793650000000 + value * 1000).toISOString(), uom: "kWh" } },
     }), { qos: durable ? 1 : 0 });
     const read = async (table: string) => {
       const response = await fetch(new URL(`/exec?query=${encodeURIComponent(`select numberValue from ${table} order by numberValue`)}`, endpoint));
@@ -346,10 +346,13 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
       assert.equal(capturing.phase, "target-capturing");
       await publish(changed, "changed", 20);
       await publish(sibling, "unchanged", 21);
-      // A retry of the same measurement must also converge at the sink.
-      if (durable) await publish(sibling, "unchanged", 21);
+      if (durable) {
+        // The same retry converges only for the target configured to deduplicate.
+        await publish(changed, "changed", 20);
+        await publish(sibling, "unchanged", 21);
+      }
       await run("target capture fsynced", async () =>
-        (await fs.readdir(path.join(target.store, "events"))).filter(file => file.endsWith(".event")).length === (durable ? 4 : 2));
+        (await fs.readdir(path.join(target.store, "events"))).filter(file => file.endsWith(".event")).length === (durable ? 5 : 2));
       assert.deepEqual(await read(newTable), []);
       assert.deepEqual(await read(siblingTable), []);
       assert.equal(new ReplayControl(targetReplayFile, () => 0).hasInitialMaintenancePause(target.adoption), true);
@@ -451,14 +454,14 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
       const release = await exchange(targetProcess, targetLaunchId, "release-target", { binding, previous: drained });
       assert.equal(release.ok, true, JSON.stringify(release));
       assert.equal(release.status.evidence.phase, "target-released");
-      await run("all QuestDB rows", async () => (await read(newTable)).length === (durable ? 2 : 1) && (await read(siblingTable)).length === 2);
+      await run("all QuestDB rows", async () => (await read(newTable)).length === (durable ? 2 : 1) && (await read(siblingTable)).length === (durable ? 3 : 2));
       const old = await read(oldTable);
       const next = await read(newTable);
       const unchanged = await read(siblingTable);
-      assert.deepEqual(old, outage ? [1, 2, 10] : [10]); assert.deepEqual(next, durable ? [20, 99] : [20]); assert.deepEqual(unchanged, [11, 21]);
+      assert.deepEqual(old, outage ? [1, 2, 10] : [10]); assert.deepEqual(next, durable ? [20, 99] : [20]); assert.deepEqual(unchanged, durable ? [11, 21, 21] : [11, 21]);
       assert.equal(await usesDedup(oldTable), true);
       assert.equal(await usesDedup(newTable), durable);
-      assert.equal(await usesDedup(siblingTable), durable);
+      assert.equal(await usesDedup(siblingTable), false);
       assert.equal(new ReplayControl(targetReplayFile, () => 0).paused, false);
       if (durable) {
         await run("empty target queues", async () => {
