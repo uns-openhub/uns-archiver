@@ -106,10 +106,11 @@ type QueuedGapAdapter = {
   queueIdentity?: () => string;
   inputBoundary?: {
     kind?: "mqtt-qos0-gap-v1";
-    quiesceSource(): Promise<string | { closedAt: number }>;
-    openTarget(checkpoint: string): Promise<string | { openedAt: number }>;
+    acceptsMqttQosChange?: true;
+    quiesceSource(binding: { acceptedInputLoss?: true }): Promise<string | { closedAt: number }>;
+    openTarget(checkpoint: string, binding: { acceptedInputLoss?: true }): Promise<string | { openedAt: number }>;
   };
-  recoverSourceInput?: (checkpoint: string) => Promise<string>;
+  recoverSourceInput?: (checkpoint: string, binding: { acceptedInputLoss?: true }) => Promise<string>;
   drainApplication?: () => Promise<void>;
   fenceDrainedSource?: () => Promise<void>;
   assertTargetEffectsHeld?: () => void;
@@ -260,8 +261,7 @@ function resolveIngestMode(storage: any, unsPacket: any): IngestMode {
 
 let config = await ConfigFile.loadConfig();
 const persistentInput = config.archiver?.qos1Input;
-const requiresGapAcceptance = persistentInput === undefined;
-if (queuedTarget && Boolean(queuedTarget.acceptedInputLoss) !== requiresGapAcceptance)
+if (queuedTarget && !persistentInput && !queuedTarget.acceptedInputLoss)
   throw Error("Archive MQTT handover input policy differs from the reviewed binding.");
 if (persistentInput && config.uns.handover !== false)
   throw Error("Persistent archive input requires exclusive ownership; disable legacy RAM handover and use queued handover.");
@@ -1425,8 +1425,8 @@ async function registerQueuedArchiver() {
         throw Error("Archiver target replay is paused.");
     },
     inputBoundary: {
-      ...(persistentInput ? {} : {kind: "mqtt-qos0-gap-v1" as const}),
-      async quiesceSource() {
+      ...(persistentInput ? {acceptsMqttQosChange: true as const} : {kind: "mqtt-qos0-gap-v1" as const}),
+      async quiesceSource(handover) {
         assertSourceHandoverAcceptance();
         if (ingestionPaused || replayControl?.paused || targetJournal.snapshot().policy.rules.length)
           throw Error("Resume Archive pauses before queued handover.");
@@ -1442,28 +1442,29 @@ async function registerQueuedArchiver() {
         let witness: string | { closedAt: number };
         if (durableReceiver) {
           await durableReceiver.close();
-          witness = durableReceiver.checkpoint;
+          witness = handover.acceptedInputLoss ? { closedAt: Date.now() } : durableReceiver.checkpoint;
         } else witness = await input.closeQueuedHandoverQos0Input();
         assertSourceHandoverAcceptance();
         queuedSourceClosed = true;
         return witness;
       },
-      async openTarget(checkpoint: string) {
+      async openTarget(checkpoint, handover) {
         queuedHandoverEffects.assertHeld();
         if (!capacity()) throw Error("Archiver target cannot retain incoming data.");
-        if (durableReceiver && checkpoint !== durableReceiver.checkpoint) throw Error("Source and target MQTT session or subscriptions differ");
+        if (durableReceiver && !handover.acceptedInputLoss && checkpoint !== durableReceiver.checkpoint)
+          throw Error("Source and target MQTT session or subscriptions differ");
         let witness: string | { openedAt: number };
         if (durableReceiver) {
-          await durableReceiver.open(true);
-          witness = durableReceiver.checkpoint;
+          await durableReceiver.open(handover.acceptedInputLoss ? "fresh" : true);
+          witness = handover.acceptedInputLoss ? { openedAt: Date.now() } : durableReceiver.checkpoint;
         } else witness = await input.openQueuedHandoverQos0Input();
         queuedActivationAcknowledged = true;
         return witness;
       },
     },
-    async recoverSourceInput(checkpoint) {
+    async recoverSourceInput(checkpoint, handover) {
       if (durableReceiver) {
-        if (checkpoint !== durableReceiver.checkpoint) throw Error("Recovered source session differs");
+        if (!handover.acceptedInputLoss && checkpoint !== durableReceiver.checkpoint) throw Error("Recovered source session differs");
         await durableReceiver.close();
       } else await input.closeQueuedHandoverQos0Input();
       assertSourceHandoverAcceptance();
