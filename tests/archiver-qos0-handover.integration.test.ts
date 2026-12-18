@@ -13,28 +13,23 @@ import test from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
-  readRetainedStoreManifest, writeRetainedStoreBinding, writeRetainedStoreJson, type StoreBinding,
+  prepareEmptyRetainedStore, readRetainedStoreManifest, writeRetainedStoreBinding, writeRetainedStoreJson,
 } from "@uns-kit/core/runtime/retained-store.js";
+import * as sdk from "@uns-kit/core/runtime/queued-handover.js";
+import { createQueuedMqttHandoverApproval, observeQueuedMqttHandover } from "@uns-kit/core/runtime/queued-handover-mqtt.js";
 import { ReplayControl } from "../src/replay-control.js";
 
-const sdkModule: string = "@uns-kit/core/runtime/queued-handover.js";
-const sdk = await import(sdkModule).catch(() => null);
-const freshStoreSdk = await import("@uns-kit/core/runtime/retained-store.js") as {
-  prepareEmptyRetainedStore?: (input: {
-    instanceDirectory: string; retainedRoot: string; binding: StoreBinding;
-    manifest: ReturnType<typeof readRetainedStoreManifest>;
-  }) => void;
-};
 const endpoint = process.env.ARCHIVER_TEST_QUESTDB;
 const mqttEndpoint = process.env.ARCHIVER_TEST_MQTT;
 const repo = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const mqtt = createRequire(import.meta.resolve("@uns-kit/core"))("mqtt");
 
 test("built Archiver uses real MQTT and QuestDB during queued handover", {
-  skip: !endpoint || !mqttEndpoint || !sdk || !freshStoreSdk.prepareEmptyRetainedStore,
+  skip: !endpoint || !mqttEndpoint,
   timeout: 120_000, concurrency: 3,
 }, async t => {
   const cases = [
+    { fault: "peer", name: "signed MQTT cutover from QoS 0 to 1 gates target writes until source drain" },
     { fault: "durable", name: "persistent QoS 1 session survives source exit and captures the offline publication on another node" },
     { fault: "none", name: "cutover retains independent configs and recovers a frozen source" },
     { fault: "capture", name: "capture failure after source exit blocks target release" },
@@ -65,6 +60,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
     const processes: ReturnType<typeof spawn>[] = [];
     const logs = new Map<ReturnType<typeof spawn>, string>();
     let sourceWrite = false;
+    let sourceWriteHeld = false;
     const serviceToken = randomUUID();
     const discovery = createServer((req, res) => {
       req.resume();
@@ -82,6 +78,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       if (!sourceWrite && req.method === "POST" && req.url?.startsWith("/write")) {
+        sourceWriteHeld = true;
         res.writeHead(503).end("Local fixture holds source ILP");
         return;
       }
@@ -112,13 +109,14 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
         UNS_CONTROLLER_NAME: path.basename(instance) === "target" ? "test-node-b" : "test-node-a",
         PATH: process.env.PATH, NODE_ENV: "test", UNS_API_JWT_SECRET: randomUUID(), UNS_ARCHIVER_TRACE: "1",
         UNS_SERVICE_TOKEN_FILE: path.join(root, "service-token"), RTT_INSTANCE_ID: path.basename(instance),
-        UNS_RETAINED_STORE_ROOT: retainedRoot(path.basename(instance)), UNS_HANDOVER_LAUNCH_ID: launchId, UNS_HANDOVER_PM2_IPC: "1",
+        UNS_RETAINED_STORE_ROOT: retainedRoot(path.basename(instance)), UNS_HANDOVER_LAUNCH_ID: launchId,
+        ...(fault === "peer" ? {} : { UNS_HANDOVER_PM2_IPC: "1" }),
         ...env,
       };
       const entry = path.join(repo, "dist/index.js");
       const child = containers ? containerProcess() : spawn(process.execPath, [
         path.join(repo, "tests/fixtures/archiver-process-bootstrap.mjs"), entry,
-      ], {cwd: instance, env: environment, stdio: ["ignore", "pipe", "pipe", "ipc"]});
+      ], {cwd: instance, env: environment, stdio: fault === "peer" ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "ipc"]});
       function containerProcess() {
         const name = "archiver-test-" + launchId + "-" + randomUUID().slice(0, 6);
         const sdkRoot = path.resolve(sdkPackage, "../..");
@@ -166,13 +164,13 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
         const requestId = randomUUID();
         const timeout = setTimeout(() => { child.off("message", onMessage); reject(Error("Archiver status unanswered")); }, 2000);
         const onMessage = (message: any) => {
-          if (message?.topic !== sdk!.QUEUED_HANDOVER_RESPONSE_TOPIC || message?.data?.requestId !== requestId) return;
+          if (message?.topic !== sdk.QUEUED_HANDOVER_RESPONSE_TOPIC || message?.data?.requestId !== requestId) return;
           clearTimeout(timeout); child.off("message", onMessage);
-          resolve(sdk!.queuedHandoverResponseSchema.parse(message.data));
+          resolve(sdk.queuedHandoverResponseSchema.parse(message.data));
         };
         child.on("message", onMessage);
-        child.send({ type: "process:msg", topic: sdk!.QUEUED_HANDOVER_TOPIC, data: {
-          type: sdk!.QUEUED_HANDOVER_TOPIC, protocol: 1, requestId, launchId, action, ...fields,
+        child.send({ type: "process:msg", topic: sdk.QUEUED_HANDOVER_TOPIC, data: {
+          type: sdk.QUEUED_HANDOVER_TOPIC, protocol: 1, requestId, launchId, action, ...fields,
         } });
       });
     const status = async (child: Child, launchId: string) => {
@@ -190,7 +188,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
         uns: { graphql: `http://${serviceHost}:${discoveryPort}/graphql`, rest: `http://${serviceHost}:${discoveryPort}/api`,
           processName: `archiver-gap-${instanceId}-${id}`, instanceMode: "force", handover: false, env: "dev" },
         infra: { host: serviceHost, port: Number(new URL(mqttEndpoint!).port) },
-        archiver: { ...(durable ? { qos1Input: { clientId: "test-archiver-" + id, sessionExpirySeconds: 600 } } : {}),
+        archiver: { ...(durable || (fault === "peer" && role === "target") ? { qos1Input: { clientId: "test-archiver-" + id, sessionExpirySeconds: 600 } } : {}),
           ingestQueueMaxEvents: 64, ingestConcurrency: 4, storedReplayIntervalMs: 500,
           targetJournal: { maxBytes: 16 * 1024 ** 2, reserveBytes: 1024 ** 2 } },
         questdb: {
@@ -211,7 +209,7 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
         directory: store, format: manifest.format, configurationDigest: "a".repeat(64),
         owner: { rttNode: pkg.name, version: pkg.version, instanceId }, maintenance: true as const };
       if (role === "target") {
-        freshStoreSdk.prepareEmptyRetainedStore!({ instanceDirectory: instance, retainedRoot: retained, binding, manifest });
+        prepareEmptyRetainedStore({ instanceDirectory: instance, retainedRoot: retained, binding, manifest });
       } else {
         await fs.mkdir(path.join(store, "events"), { recursive: true, mode: 0o700 });
         writeRetainedStoreBinding(instance, binding);
@@ -221,11 +219,11 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
         replay.ensureMaintenancePause(binding.operationId);
         replay.command({ action: "resume", requestId: randomUUID(), expectedRevision: 1, reason: "Previously commissioned source" }, "local-test");
       }
-      return { instance, store, adoption: binding.operationId, identity: sdk!.queuedHandoverRetainedStoreIdentity(binding) };
+      return { instance, store, adoption: binding.operationId, identity: sdk.queuedHandoverRetainedStoreIdentity(binding) };
     };
     const publish = (topic: string, group: string, value: number) => client.publishAsync(topic, JSON.stringify({
       version: "2.0.0", message: { data: { dataGroup: group, eventId: group + "-" + value, value, time: new Date(1793650000000 + value * 1000).toISOString(), uom: "kWh" } },
-    }), { qos: durable ? 1 : 0 });
+    }), { qos: durable || fault === "peer" ? 1 : 0 });
     const read = async (table: string) => {
       const response = await fetch(new URL(`/exec?query=${encodeURIComponent(`select numberValue from ${table} order by numberValue`)}`, endpoint));
       const json = await response.json() as { dataset?: [number][]; error?: string };
@@ -279,6 +277,47 @@ test("built Archiver uses real MQTT and QuestDB during queued handover", {
         assert.deepEqual(await once(incompatible, "exit"), [1, null]);
         assert.match(logs.get(incompatible) ?? "", /clean sessions without expiry/);
         assert.doesNotMatch(logs.get(incompatible) ?? "", /Connected to MQTT broker/);
+      }
+      if (fault === "peer") {
+        const grants = createQueuedMqttHandoverApproval(binding, { source: 0, target: 1 });
+        const observer = observeQueuedMqttHandover(grants.approval);
+        const wire = new Map<string, Buffer>();
+        client.on("message", (topic: string, payload: Buffer) => {
+          if (observer.topics.includes(topic)) wire.set(topic, payload);
+        });
+        await client.subscribeAsync(observer.topics, { qos: 1 });
+        const sourceFile = path.join(source.instance, "queued-mqtt-grant.json");
+        const targetFile = path.join(target.instance, "queued-mqtt-grant.json");
+        const sourceProcess = start(source.instance, sourceLaunchId, { UNS_QUEUED_MQTT_MANAGED_GRANT_FILE: sourceFile });
+        await run("source subscribed", () => logs.get(sourceProcess)?.includes("No active message received within timeout.") ?? false, 40000);
+        await publish(changed, "changed", 10);
+        await run("blocked source write", () => sourceWriteHeld);
+        writeRetainedStoreJson(targetFile, grants.target);
+        start(target.instance, targetLaunchId, {
+          UNS_QUEUED_HANDOVER_ROLE: "target", UNS_QUEUED_HANDOVER_BINDING: JSON.stringify(binding),
+          UNS_QUEUED_MQTT_GRANT_FILE: targetFile, UNS_QUEUED_MQTT_MANAGED_GRANT_FILE: targetFile,
+        });
+        writeRetainedStoreJson(sourceFile, grants.source);
+        await run("signed target capture", () => {
+          const topic = observer.topics[1]!;
+          const payload = wire.get(topic);
+          return !!payload && observer.read(topic, payload)?.status.phase === "target-capturing";
+        });
+        await publish(changed, "changed", 20);
+        await run("captured on disk", async () =>
+          (await fs.readdir(path.join(target.store, "events"))).some(file => file.endsWith(".event")));
+        assert.deepEqual(await read(newTable), []);
+        sourceWrite = true;
+        await run("signed source drain and release", () => {
+          const a = wire.get(observer.topics[0]!);
+          const b = wire.get(observer.topics[1]!);
+          return !!a && !!b && !!observer.complete(a, b);
+        }, 40000);
+        await publish(changed, "changed", 30);
+        await run("released writes visible", async () => (await read(newTable)).length >= 2);
+        assert.deepEqual(await read(oldTable), [10]);
+        assert.deepEqual(await read(newTable), [20, 30]);
+        return;
       }
       let sourceProcess = start(source.instance, sourceLaunchId);
       const targetProcess = start(target.instance, targetLaunchId, {
