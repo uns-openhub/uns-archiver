@@ -4,7 +4,11 @@ import { historicalImportApi, historicalImportOpenApiSchema, historicalImportOpe
 import { historicalPrefixesOverlap, ImportError, type HistoricalImportSettings, type ImportMapping, type ImportProfile } from "./historical-import-source.js";
 import { deriveQuestDbTopicIdentity } from "./writers/questdb-identity.js";
 import {realpathSync as realpathSyncForStore} from "node:fs";
-import {openRetainedStoreLease, readRetainedStoreManifest, readRetainedStoreJson, resolveRetainedStoreResources, retainedStoreEntry, type RetainedStoreManifest, type StoreBinding} from "@uns-kit/core/runtime/retained-store.js";
+import {
+  queuedHandoverRetainedStoreIdentity, queuedHandoverSourceRecoveryLaunch,
+  queuedHandoverTargetLaunch, readQueuedHandoverState,
+} from "@uns-kit/core/runtime/queued-handover.js";
+import {openRetainedStoreLease, readRetainedStoreManifest, readRetainedStoreJson, resolveRetainedStoreResources, retainedStoreEntry, isFreshRetainedStore} from "@uns-kit/core/runtime/retained-store.js";
 import {fileURLToPath} from "node:url";
 import { ReplayControl, replayControlApi, replayStatusOperations, replayCommandOperations, replayCommandOpenApiSchema } from "./replay-control.js";
 import { DurableMqttInput } from "@uns-kit/core/uns-mqtt/durable-input.js";
@@ -14,7 +18,7 @@ import { HistorianViews } from "./historian-views.js";
 import { TargetControlError as HistorianControlError } from "./target-journal.js";
 import { verifiedOperator, targetControlApi, targetCommandOpenApiSchema, targetStatusOperatorOperations, targetControlOperatorOperations } from "./target-control-api.js";
 import { assertStoredQueueDrainedForHandover, createArchiverHandoverState } from "./archiver-handover-state.js";
-import { ArchiverHandoverEffects, drainArchiverHandoverWork, observeArchiverQueues, type ArchiverQueueObservation } from "./archiver-queued-handover.js";
+import { ArchiverHandoverEffects, drainArchiverHandoverWork, observeArchiverQueues } from "./archiver-queued-handover.js";
 import { TargetStorageError } from "./target-journal.js";
 import { archiveInputReadiness } from "./archive-input-readiness.js";
 import { assessArchiveWriteHealth } from './archive-write-health.js';
@@ -94,60 +98,19 @@ let pkgInfo: { name: string; version: string } | null = null;
 let verifiedManagedIdentity: { controllerName: string; instanceId: string } | null = null;
 
 
-// An unpublished SDK can be tested alongside the supported registry version
-// without teaching an older runtime to ignore a managed launch fence.
-type QueuedGapProxy = UnsMqttProxy & {
-  setInputHandler(handler: (event: { topic: string; message: string }) => Promise<void>): void;
-  closeQueuedHandoverQos0Input(): Promise<{ closedAt: number }>;
-  openQueuedHandoverQos0Input(): Promise<{ openedAt: number }>;
-};
-type QueuedGapAdapter = {
-  observeApplication(): ArchiverQueueObservation[];
-  queueIdentity?: () => string;
-  inputBoundary?: {
-    kind?: "mqtt-qos0-gap-v1";
-    acceptsMqttQosChange?: true;
-    quiesceSource(binding: { acceptedInputLoss?: true }): Promise<string | { closedAt: number }>;
-    openTarget(checkpoint: string, binding: { acceptedInputLoss?: true }): Promise<string | { openedAt: number }>;
-  };
-  recoverSourceInput?: (checkpoint: string, binding: { acceptedInputLoss?: true }) => Promise<string>;
-  drainApplication?: () => Promise<void>;
-  fenceDrainedSource?: () => Promise<void>;
-  assertTargetEffectsHeld?: () => void;
-  assertTargetReleaseReady?: () => void;
-  releaseTargetEffects?: () => Promise<void>;
-  targetCapacityAvailable?: () => boolean;
-};
-type GapSdk = {
-  QUEUED_HANDOVER_STATE: string;
-  queuedHandoverTargetLaunch(): { acceptedInputLoss?: true } | undefined;
-  queuedHandoverSourceRecoveryLaunch(): object | undefined;
-  readQueuedHandoverState(directory: string): {
-    role: string; pending: string | null; evidence: readonly { phase: string }[];
-  } | undefined;
-  queuedHandoverRetainedStoreIdentity(binding: StoreBinding): string;
-};
 const retainedPackageRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const instanceDirectory = realpathSyncForStore(path.resolve("."));
 const retainedPackage=readRetainedStoreJson(path.join(retainedPackageRoot,"package.json")) as {name:string;version:string};
 const retainedManifest = readRetainedStoreManifest(retainedPackageRoot);
 const retainedStore = resolveRetainedStoreResources(instanceDirectory, retainedManifest,
   {rttNode:retainedPackage.name,version:process.env.version ?? retainedPackage.version,...(process.env.RTT_INSTANCE_ID ? {instanceId:process.env.RTT_INSTANCE_ID} : {})});
-const queuedSdkModule: string = "@uns-kit/core/runtime/queued-handover.js";
-const queuedSdk = await import(queuedSdkModule).catch(() => null) as GapSdk | null;
-const queuedProxy = UnsMqttProxy.prototype as Partial<QueuedGapProxy>;
-const queuedGapSupported = !!queuedSdk?.queuedHandoverRetainedStoreIdentity &&
-  typeof queuedProxy.closeQueuedHandoverQos0Input === "function" && typeof queuedProxy.openQueuedHandoverQos0Input === "function" &&
-  typeof queuedProxy.setInputHandler === "function";
 const queuedLaunchRequested = Boolean(process.env.UNS_QUEUED_HANDOVER_ROLE || process.env.UNS_QUEUED_HANDOVER_BINDING ||
   process.env.UNS_QUEUED_HANDOVER_RECOVERY);
-const priorQueuedLedger = path.join(instanceDirectory, queuedSdk?.QUEUED_HANDOVER_STATE ?? "queued-handover-state.json");
-if ((queuedLaunchRequested || retainedStoreEntry(priorQueuedLedger)) && (!queuedGapSupported || !retainedStore.binding))
-  throw Error("Archiver MQTT does not support queued handover target activation with this SDK or store.");
-const queuedTarget = queuedGapSupported ? queuedSdk?.queuedHandoverTargetLaunch() : undefined;
-const queuedRecovery = queuedGapSupported ? queuedSdk?.queuedHandoverSourceRecoveryLaunch() : undefined;
-
-const priorQueued = queuedGapSupported ? queuedSdk?.readQueuedHandoverState(instanceDirectory) : undefined;
+const priorQueued = readQueuedHandoverState(instanceDirectory);
+if ((queuedLaunchRequested || priorQueued) && !retainedStore.binding)
+  throw Error("Archiver MQTT does not support queued handover target activation without a retained store.");
+const queuedTarget = queuedHandoverTargetLaunch();
+const queuedRecovery = queuedHandoverSourceRecoveryLaunch();
 if (!queuedTarget && !queuedRecovery && priorQueued &&
   (priorQueued.pending || priorQueued.role !== "target" || priorQueued.evidence.at(-1)?.phase !== "target-released"))
   throw Error("Previous queued handover still fences this Archiver launch.");
@@ -158,11 +121,8 @@ let queuedSourceWriteFenced = false;
 let queuedAcceptanceFailed = false;
 let queuedActivationAcknowledged = false;
 const retainedLease=retainedStore.binding ? openRetainedStoreLease(retainedStore.binding) : undefined;
-const freshStoreSdk = await import("@uns-kit/core/runtime/retained-store.js") as {
-  isFreshRetainedStore?: (binding: StoreBinding, manifest: RetainedStoreManifest) => boolean;
-};
 const verifiedFreshStore = Boolean(queuedTarget && retainedStore.binding &&
-  freshStoreSdk.isFreshRetainedStore?.(retainedStore.binding, retainedManifest));
+  isFreshRetainedStore(retainedStore.binding, retainedManifest));
 const EVENT_STORAGE_DIR = retainedStore.resources.events!;
 const EVENT_FILE_EXTENSION = ".event";
 const EVENT_PROCESSING_EXTENSION = ".processing";
@@ -270,7 +230,7 @@ const queuedMqttChannelsCompatible = [resolveMqttChannel(config.infra), resolveM
   .every(channel => !channel.clientId && channel.clean !== false && (channel.properties?.sessionExpiryInterval ?? 0) === 0);
 if (queuedLaunchRequested && !queuedMqttChannelsCompatible)
   throw Error("Queued Archiver launches require generated MQTT client IDs and clean sessions without expiry.");
-const managedQueuedInput = queuedGapSupported && queuedMqttChannelsCompatible &&
+const managedQueuedInput = queuedMqttChannelsCompatible &&
   !!retainedStore.binding && !!process.env.UNS_HANDOVER_LAUNCH_ID;
 let mqttInput: UnsMqttProxy | undefined;
 let inputHandlerInstalled = false;
@@ -1369,17 +1329,15 @@ function spoolInactiveForHandover() {
 }
 
 async function registerQueuedArchiver() {
-  const owner = inputProcess as (UnsProxyProcess & {
-    enableQueuedHandover?: (adapter: QueuedGapAdapter) => Promise<void> | void;
-  }) | undefined;
+  const owner = inputProcess;
   if (!managedQueuedInput) {
     if (queuedLaunchRequested) throw Error("The guarded Archiver MQTT role is unavailable.");
-    await owner?.enableQueuedHandover?.({ observeApplication: queuedApplicationObservations });
+    await owner?.enableQueuedHandover({ observeApplication: queuedApplicationObservations });
     return;
   }
   const binding = retainedStore.binding!;
-  const input = mqttInput as QueuedGapProxy | undefined;
-  if (!owner?.enableQueuedHandover || !input || !inputHandlerInstalled)
+  const input = mqttInput;
+  if (!owner || !input || !inputHandlerInstalled)
     throw Error("The guarded Archiver MQTT proxy is unavailable.");
   const capacity = () => {
     const adoptionPause = queuedTarget && verifiedFreshStore && replayControl?.hasInitialMaintenancePause(binding.operationId);
@@ -1396,7 +1354,7 @@ async function registerQueuedArchiver() {
   };
   await owner.enableQueuedHandover({
     observeApplication: queuedApplicationObservations,
-    queueIdentity: () => queuedSdk!.queuedHandoverRetainedStoreIdentity(binding),
+    queueIdentity: () => queuedHandoverRetainedStoreIdentity(binding),
     targetCapacityAvailable: capacity,
     assertTargetEffectsHeld: () => {
       if (!queuedTarget || archiverCanWrite() || queuedAcceptanceFailed)
@@ -1896,8 +1854,7 @@ async function subscribeToTopics(topics: string[]) {
         }),
         mqttSubToTopics: proxyTopics,
         subscribeThrottlingDelay: 0,
-        ...(managedQueuedInput && !persistentInput ? { managedInput: true } : {}),
-        ...{ queuedHandoverQos0Input: managedQueuedInput && !persistentInput ? true as const : undefined },
+        ...(managedQueuedInput && !persistentInput ? { managedInput: true, queuedHandoverQos0Input: true } : {}),
       }
     );
     mqttInput.event.on("mqttProxyStatus", event => {
@@ -1938,7 +1895,7 @@ async function subscribeToTopics(topics: string[]) {
         timer.unref();
       }
     } else if (managedQueuedInput) {
-      (mqttInput as QueuedGapProxy).setInputHandler(async incoming => {
+      mqttInput.setInputHandler(async incoming => {
         try { handleIncoming(receivedEvent(incoming)); }
         catch (error) { queuedAcceptanceFailed = true; throw error; }
       });

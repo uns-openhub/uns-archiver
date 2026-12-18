@@ -593,11 +593,20 @@ It uses two disposable Node 22 containers with separate stores. The package
 directory and test temp directory must be mountable by Podman; select a shared
 `TMPDIR` when running Podman in a VM.
 
-### Queued handover with an accepted MQTT gap
+### Queued handover over MQTT
 
-Archiver advertises queued-handover protocol 1 with the corresponding
-SDK and an attached retained store. Older SDKs keep the existing
-lifecycle. The report has independent counts for live
+Use a Controller with peer MQTT handover support and UNS Kit 3.0.71 on
+both peers. The same protocol works on one Controller and across Controllers.
+Each instance needs its own retained store. Controller approves both launches,
+then the Archivers exchange signed receipts through the broker.
+
+For QoS 1 → 1 keep the same persistent client ID and subscriptions. For
+0 → 1 choose a fresh session ID. An existing session is rejected to avoid
+mixing old queued messages into the new stream. For 1 → 0, messages still
+queued at the broker may be left behind. Every transition involving QoS 0
+requires explicit acceptance of the possible gap.
+
+The report has independent counts for live
 ingestion, events awaiting topic metadata, file replay, target journal and
 durable transactions, legacy and historical imports, and QuestDB batches.
 Counts from different stages can describe the same packet. A partial file scan
@@ -615,7 +624,7 @@ The source persists waiting input and lets its live handlers finish their
 existing journal work before confirming closure. The independently prepared target durably captures input
 after its broker subscription is acknowledged. Its writes, replay and imports
 remain held until the source has drained with its prior configuration and
-Controller has confirmed source exit. Sealed legacy directories and reviewed
+the source has fenced its writes and signed the drain receipt. Sealed legacy directories and reviewed
 finite historical imports report their own work independently. Normal
 steady-state input retains its existing buffering behavior, so a source
 crash before the durable closure receipt can still lose work held in memory.
