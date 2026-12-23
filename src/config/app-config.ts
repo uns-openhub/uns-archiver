@@ -125,6 +125,16 @@ export interface ProjectAppConfig {
         cert?: string | undefined;
         key?: string | undefined;
         servername?: string | undefined;
+        /** Default archive request for scalar Data on this output. Omit to keep existing behaviour. A signal can override it with data.archive. */
+        archive?: ({
+            /** Store every sample, including unchanged values. */
+            mode: "always";
+        } | {
+            /** Store the first sample, changes and periodic confirmations. */
+            mode: "onChange";
+            /** Write the first actual sample at or after this many seconds since the last write (1 to 86400). No data is invented during outages. */
+            heartbeatSeconds: number;
+        }) | undefined;
         /** Opt-in MQTT output persistence; does not persist input subscriptions. */
         publishQueue?: {
             enabled?: boolean;
@@ -367,6 +377,18 @@ export interface ProjectAppConfig {
         dataStorage: {
             /** Prefix used when naming QuestDB tables for this topic */
             tablePrefix: string;
+            /** Store every sample by default. Choose onChange with heartbeatSeconds for point telemetry, or publisher to accept data.archive on trusted topics. Data group overrides take priority. */
+            archive?: (({
+                /** Store every sample, including unchanged values. */
+                mode: "always";
+            } | {
+                /** Store the first sample, changes and periodic confirmations. */
+                mode: "onChange";
+                /** Write the first actual sample at or after this many seconds since the last write (1 to 86400). No data is invented during outages. */
+                heartbeatSeconds: number;
+            }) | {
+                mode: "publisher";
+            }) | undefined;
             /** Exact numeric data tables to provision five-minute history for after the archiver observes their mapping. */
             fiveMinuteTables?: string[] | undefined;
             /** UNS topic filter subscribed for ingestion */
@@ -380,6 +402,18 @@ export interface ProjectAppConfig {
             /** Per-dataGroup ingestion mode overrides */
             dataGroups?: {
                 name: string;
+                /** Store every sample by default. Choose onChange with heartbeatSeconds for point telemetry, or publisher to accept data.archive on trusted topics. Data group overrides take priority. */
+                archive?: (({
+                    /** Store every sample, including unchanged values. */
+                    mode: "always";
+                } | {
+                    /** Store the first sample, changes and periodic confirmations. */
+                    mode: "onChange";
+                    /** Write the first actual sample at or after this many seconds since the last write (1 to 86400). No data is invented during outages. */
+                    heartbeatSeconds: number;
+                }) | {
+                    mode: "publisher";
+                }) | undefined;
                 /** Ingestion mode override for this dataGroup */
                 ingestMode: "append" | "dedup" | "window_replace";
                 /** Optional override for data messages in this dataGroup */

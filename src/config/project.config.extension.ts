@@ -1,10 +1,16 @@
 import { z } from "zod";
+import { archivePolicySchema } from "@uns-kit/core/uns/archive-policy.js";
 import { historicalImportSettingsSchema } from "../historical-import-source.js";
 import { archiveTopicExclusionsSchema } from "../archive-topic-admission.js";
 import {
   secretPlaceholderSchema,
   secretValueSchema,
 } from "@uns-kit/core/uns-config/secret-placeholders.js";
+
+const storagePolicy = z.union([
+  archivePolicySchema,
+  z.strictObject({ mode: z.literal("publisher") }),
+]).optional().describe("Store every sample by default. Choose onChange with heartbeatSeconds for point telemetry, or publisher to accept data.archive on trusted topics. Data group overrides take priority.");
 
 const nonEmptySecretValueSchema = secretValueSchema.refine(
   (value) => typeof value !== "string" || value.trim().length > 0,
@@ -228,6 +234,7 @@ export const projectExtrasSchema = z.object({
               .describe(
                 "Prefix used when naming QuestDB tables for this topic",
               ),
+            archive: storagePolicy,
             fiveMinuteTables: z.array(z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]{0,119}_data$/)).max(128).optional()
               .describe("Exact numeric data tables to provision five-minute history for after the archiver observes their mapping."),
             topic: z
@@ -257,6 +264,7 @@ export const projectExtrasSchema = z.object({
                       1,
                       "questdb.dataStorage[].dataGroups[].name is required",
                     ),
+                  archive: storagePolicy,
                   ingestMode: z
                     .enum(["append", "dedup", "window_replace"])
                     .describe("Ingestion mode override for this dataGroup"),

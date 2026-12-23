@@ -47,6 +47,7 @@ import { buildServiceApiInteractions, type UnsProxyProcessWithApi } from "@uns-k
 
 import { ActiveUnsTopics, UnsTopicMetadata } from "./active-uns-topics.js";
 import { TopicMatcher } from "./topic-matcher.js";
+import { archiveHeartbeat } from "./archive-policy.js";
 import { ArchiveTopicAdmission, archiveTopicExclusionsSchema } from "./archive-topic-admission.js";
 import { UnsPacket } from "@uns-kit/core/uns/uns-packet.js";
 
@@ -901,9 +902,9 @@ const flushInactiveBuffer = (): void => {
   if (traceIngestEnabled && transferred) logger.info(`[trace][buffer] transferred ${transferred} active events to bounded ingest queue.`);
 };
 const topicObservations = new TopicObservations();
-const recordObservedDataGroup = (topic: string, kind: "data" | "table", dataGroup: string | null | undefined): boolean => {
+const recordObservedDataGroup = (topic: string, kind: "data" | "table", dataGroup: string | null | undefined, heartbeatMs?: number): boolean => {
   const normalizedTopic = sanitizeTopicName(topic ?? "");
-  return normalizedTopic && activeTopicSet.has(normalizedTopic) ? topicObservations.record(normalizedTopic, kind, dataGroup) : false;
+  return normalizedTopic && activeTopicSet.has(normalizedTopic) ? topicObservations.record(normalizedTopic, kind, dataGroup, heartbeatMs) : false;
 };
 const getObservedDataGroups = (topic: string, suffix: "_data" | "_table"): Array<string | null> =>
   topicObservations.groups(sanitizeTopicName(topic), suffix);
@@ -1192,6 +1193,8 @@ async function publishQuestDbMappingSnapshot() {
       return tableSuffixes.flatMap((suffix) =>
         getObservedDataGroups(topic, suffix).map((dataGroup) => ({
           tableName: buildQuestDbTableName(tablePrefix, dataGroup, suffix),
+          archiveHeartbeatMs: suffix === "_data"
+            ? topicObservations.heartbeat(sanitizeTopicName(topic), dataGroup) : undefined,
           tablePrefix,
           dataGroup,
           suffix,
@@ -1237,7 +1240,7 @@ async function sendQuestDbMapping(payload: {
   version: string;
   processName: string;
   questdb: { configurationString: string | undefined };
-  mappings: Array<{ topic: string; tableName: string; tablePrefix: string; dataGroup: string | null; suffix: "_data" | "_table" }>;
+  mappings: Array<{ topic: string; tableName: string; tablePrefix: string; dataGroup: string | null; suffix: "_data" | "_table"; archiveHeartbeatMs?: number }>;
   activeTopicsSnapshot?: { schemaVersion: number; topics: string[] };
   updatedAt: string;
 }) {
@@ -2176,9 +2179,12 @@ async function processEvent(
       return true;
     }
 
+    const ingestMode = resolveIngestMode(storage, unsPacket);
+    // Advertise the actual archive cadence, including group and publisher overrides.
+    const heartbeatMs = ingestMode === "window_replace" ? undefined : archiveHeartbeat(storage, unsPacket);
     let mappingUpdated = false;
     if (unsPacket.message.data) {
-      mappingUpdated = recordObservedDataGroup(inputTopic, "data", unsPacket.message.data.dataGroup) || mappingUpdated;
+      mappingUpdated = recordObservedDataGroup(inputTopic, "data", unsPacket.message.data.dataGroup, heartbeatMs) || mappingUpdated;
     }
     if (unsPacket.message.table) {
       mappingUpdated = recordObservedDataGroup(inputTopic, "table", unsPacket.message.table.dataGroup) || mappingUpdated;
@@ -2192,7 +2198,6 @@ async function processEvent(
       topicMetadata[sanitizeTopicName(inputTopic)] ??
       undefined;
 
-    const ingestMode = resolveIngestMode(storage, unsPacket);
 
     if (traceIngest) {
       const kind = unsPacket.message.table ? "table" : unsPacket.message.data ? "data" : "other";
@@ -2227,7 +2232,7 @@ async function processEvent(
       meta,
       ingestMode,
       entityIdentity.evidence ?? undefined,
-      { occurrenceId: eventId },
+      { occurrenceId: eventId, heartbeatMs },
     );
 
     if (traceIngest) {

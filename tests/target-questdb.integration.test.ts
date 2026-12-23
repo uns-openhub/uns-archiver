@@ -104,6 +104,17 @@ test(
       );
     };
     try {
+      // Exercise the real durable target and compare the same raw stream.
+      for (const [seconds, value] of [[0, 0], [1, 0], [2, 1], [301, 1], [302, 1], [303, 0]]) {
+        const input = packet(seconds);
+        input.message.data.value = value;
+        for (const group of ["onchange", "every"]) {
+          await runtime.writer.writeUnsPacket(input, prefix + "_" + group, "canary/meter/value",
+            undefined, "append", undefined, { heartbeatMs: group === "onchange" ? 300000 : undefined });
+        }
+      }
+      const raw = await waitRows("every", 6);
+      assert.deepEqual(await waitRows("onchange", 4), [raw[0], raw[2], raw[4], raw[5]]);
       await write("healthy", 1);
       await waitRows("healthy", 1);
       const command = {

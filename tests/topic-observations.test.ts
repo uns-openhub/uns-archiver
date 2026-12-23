@@ -8,3 +8,20 @@ test('removal evicts observed groups, retained topic keeps all groups, re-add st
 test('zero remaining topics evicts all observation kinds',()=>{
  const o=new TopicObservations();o.record('one','data',null);o.record('one','table','g');o.reconcile([]);assert.deepEqual(o.groups('one','_data'),[]);assert.deepEqual(o.groups('one','_table'),[]);
 });
+
+test('mapping publishes a changed effective heartbeat only for its data topic and group', () => {
+  const o = new TopicObservations();
+  assert.equal(o.record('a', 'data', 'g', 300000), true);
+  assert.equal(o.record('a', 'data', 'g', 300000), false);
+  o.record('a', 'table', 'g');
+  o.record('b', 'data', 'g', 60000);
+  assert.equal(o.heartbeat('a', 'g'), 300000);
+  assert.equal(o.heartbeat('a', null), undefined);
+  assert.equal(o.record('a', 'data', 'g', 120000), true);
+  assert.equal(o.heartbeat('a', 'g'), 120000);
+  assert.equal(o.record('a', 'data', 'g'), true);
+  assert.equal(o.heartbeat('a', 'g'), undefined);
+  assert.equal(o.heartbeat('b', 'g'), 60000);
+  o.reconcile(['a']);
+  assert.equal(o.heartbeat('b', 'g'), undefined);
+});
