@@ -1,3 +1,4 @@
+import { ArchiveSampler } from "../archive-policy.js";
 import { Sender } from "@questdb/nodejs-client";
 import { IUnsPacket } from "@uns-kit/core";
 import { NonRetryableError } from "../errors.js";
@@ -76,10 +77,11 @@ export type QuestDbEntityIdentityEvidence = {
 };
 
 export type TargetWritePayload = {
+  heartbeatMs?: number;
   packet: IUnsPacket; prefix: string; meta?: UnsTopicMetadata; mode?: IngestMode;
   identity?: QuestDbEntityIdentityEvidence; maxBatchWaitMs?: number; eventTimeMicros?: string;
 };
-type WriteOptions = { maxBatchWaitMs?: number; occurrenceId?: string; legacyKey?: string; eventTimeMicros?: string };
+type WriteOptions = { heartbeatMs?: number; maxBatchWaitMs?: number; occurrenceId?: string; legacyKey?: string; eventTimeMicros?: string };
 
 /** Split only at actual writer destinations, using the same name function as ILP. */
 export function resolvePacketTargets(packet: IUnsPacket, prefix: string) {
@@ -94,6 +96,7 @@ export function resolvePacketTargets(packet: IUnsPacket, prefix: string) {
 }
 
 export class QuestDBWriter {
+  private readonly sampler = new ArchiveSampler();
   private targetJournal?: TargetJournal<TargetWritePayload>;
   configureTargetJournal(options: Omit<ConstructorParameters<typeof TargetJournal<TargetWritePayload>>[0], "write">) {
     if (this.targetJournal) throw new Error("Target journal already configured");
@@ -104,7 +107,7 @@ export class QuestDBWriter {
     const { packet, prefix, meta, mode, identity, maxBatchWaitMs, eventTimeMicros } = entry.payload;
     const resolved = resolvePacketTargets(packet, prefix);
     if (resolved.length !== 1 || resolved[0].table !== entry.table) throw new Error("Retained target does not match packet; review required");
-    await this.writeUnsPacketDirect(packet, prefix, entry.topic, meta, mode, identity, { maxBatchWaitMs, eventTimeMicros });
+    await this.writeUnsPacketDirect(packet, prefix, entry.topic, meta, mode, identity, { maxBatchWaitMs, eventTimeMicros, heartbeatMs: entry.payload.heartbeatMs });
   }
   private readonly questDbExecConfig: QuestDbExecConfig | null;
   private readonly clearedWindows = new Set<string>();
@@ -263,7 +266,7 @@ export class QuestDBWriter {
     const id = writeOptions?.occurrenceId ?? randomUUID();
     const entries = resolvePacketTargets(unsPacket, matchingTable).map(target => ({
       id: `${id}:${target.kind}`, table: target.table, topic: String(inputTopic), legacyKey: writeOptions?.legacyKey,
-      payload: { packet: target.packet, prefix: matchingTable, meta: topicMeta, mode: ingestMode,
+      payload: { heartbeatMs: writeOptions?.heartbeatMs, packet: target.packet, prefix: matchingTable, meta: topicMeta, mode: ingestMode,
         identity: entityIdentity, maxBatchWaitMs: writeOptions?.maxBatchWaitMs,
         eventTimeMicros: writeOptions?.eventTimeMicros },
     }));
@@ -274,6 +277,25 @@ export class QuestDBWriter {
   }
 
   private async writeUnsPacketDirect(
+    unsPacket: IUnsPacket,
+    matchingTable: string,
+    inputTopic: any,
+    topicMeta?: UnsTopicMetadata,
+    ingestMode?: IngestMode,
+    entityIdentity?: QuestDbEntityIdentityEvidence,
+    writeOptions?: WriteOptions,
+  ) {
+    const write = () => this.persistPacket(unsPacket, matchingTable, inputTopic, topicMeta, ingestMode, entityIdentity, writeOptions);
+    const data = unsPacket.message.data;
+    // Keep ordinary installations on the original write path.
+    if (!data || (!writeOptions?.heartbeatMs && this.sampler.empty)) return write();
+    const table = buildQuestDbTableName(matchingTable, data.dataGroup, "_data");
+    const key = JSON.stringify([table, normalizeQuestDbFullTopic(inputTopic)]);
+    const bypass = unsPacket.message.table || ingestMode === "window_replace" || writeOptions?.legacyKey || writeOptions?.eventTimeMicros;
+    return this.sampler.write(key, unsPacket, bypass ? undefined : writeOptions?.heartbeatMs, [entityIdentity, topicMeta], write);
+  }
+
+  private async persistPacket(
     unsPacket: IUnsPacket,
     matchingTable: string,
     inputTopic: any,

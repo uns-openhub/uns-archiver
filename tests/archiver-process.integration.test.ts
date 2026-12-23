@@ -237,6 +237,7 @@ test(
           topic: `canary/archiver-process/${id}/#`,
           tablePrefix: prefix,
           ingestMode: "append",
+          ...(sourceRepo === repo && { archive: { mode: "publisher" } }),
         },
       ],
     };
@@ -507,6 +508,27 @@ test(
         ).status,
         403,
       );
+      if (sourceRepo === repo) {
+        // Only a new value and a confirmation should persist, even though
+        // every live reading has a different eventId.
+        const readGauge = async () => {
+          const sql = "select timestamp,numberValue from " + prefix + "_gauge_data order by timestamp";
+          const response = await fetch(endpoint + "/exec?query=" + encodeURIComponent(sql));
+          return response.ok ? ((await response.json()) as any).dataset : [];
+        };
+        const gaugeRows = [];
+        for (const second of [4, 5, 6]) {
+          const time = new Date(1793700000000 + second * 1000).toISOString();
+          await client.publishAsync(topics[1], JSON.stringify({
+            version: "2.0.0", message: { data: { time, dataGroup: "gauge", value: 4, uom: "A",
+              eventId: randomUUID(), archive: { mode: "onChange", heartbeatSeconds: 2 } } },
+          }), { qos: 1 });
+          if (second !== 5) gaugeRows.push([time.replace(".000Z", ".000000Z"), 4]);
+          if (second === 4) await waitFor("change stored", async () => (await readGauge()).length === 1);
+        }
+        await waitFor("heartbeat stored", async () => (await readGauge()).length >= 2);
+        assert.deepEqual(await readGauge(), gaugeRows);
+      }
       await publish(0, 1);
       await publish(1, 2);
       await publish(2, 3);

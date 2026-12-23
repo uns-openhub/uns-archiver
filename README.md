@@ -5,6 +5,39 @@ UNS data and table packets to QuestDB. It discovers active topics through the
 controller, subscribes to configured MQTT topic filters, and publishes the resulting
 QuestDB table mappings back to the UNS infrastructure.
 
+## Store changes and periodic confirmations
+
+Omitting `archive` keeps every reading. To reduce history volume without changing the publisher, configure a narrow gauge route in `questdb.dataStorage` like this one. Preserve the existing topic, prefix and ingestion mode when editing an existing route.
+
+```json
+{
+  "topic": "example/plant/line/drive/motor/01/current",
+  "tablePrefix": "demo",
+  "ingestMode": "append",
+  "archive": { "mode": "onChange", "heartbeatSeconds": 300 }
+}
+```
+
+For mixed telemetry, apply the policy to one group. For example, the following route accepts `data.archive` only on trusted gauges. The [UNS Kit example](https://github.com/uns-openhub/uns-kit/tree/master/examples/archive-on-change) shows how the publisher can request `onChange` for one reading or a complete MQTT output.
+
+```json
+{
+  "topic": "example/plant/#",
+  "tablePrefix": "demo",
+  "archive": { "mode": "always" },
+  "dataGroups": [
+    { "name": "gauges", "ingestMode": "append", "archive": { "mode": "publisher" } }
+  ]
+}
+```
+
+- A group overrides the route. Only `publisher` consults the packet. A missing or invalid request keeps every sample. Route and group defaults never require a publisher upgrade.
+- The first scalar point for each table and topic is stored. Changes to value, type, unit or identity are stored immediately. Each write resets the interval. Use whole seconds from 1 to 86400. Only a real reading with a source time at or beyond the interval confirms an unchanged value. No timer creates rows during an outage.
+- Every reading is still delivered over MQTT. The writer waits for the anchor to flush before it can skip a repeat. Restarts and cache eviction can add an extra initial measurement. Equal and out-of-order timestamps are retained and reset comparison. Late corrections cannot recreate samples already omitted.
+- Tables, windows, intervals, explicit clears and foreign event keys keep their normal behavior. An event ID alone does not distinguish an event from a periodic gauge reading. Keep events, counters, billing, exact sample averages and dense profile inputs on `always`. Avoid combining a reduced series with a consumer that requires complete fixed-rate data.
+- In Explore use **Last** and **Step** for a held value. With a compatible Controller, Explore gets the current heartbeat for each signal from the live QuestDB mapping. For example, a 500 ms gauge with a 300 s heartbeat can remain flat for five minutes without a gap. A missed heartbeat beyond the sampling tolerance breaks only that signal's line. Hollow circles mark the last and next observations. Hover inside the gap to see **No data**. The current policy cannot reconstruct a different historical policy.
+- A local interval override takes precedence. Choose a smaller chart bucket to inspect short transitions. The average of stored samples is not a time-weighted average.
+
 ## Features
 
 - Archives scalar data and table packets to QuestDB.

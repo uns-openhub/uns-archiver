@@ -1501,6 +1501,46 @@
             "servername": {
               "type": "string"
             },
+            "archive": {
+              "description": "Default archive request for scalar Data on this output. Omit to keep existing behaviour. A signal can override it with data.archive.",
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "const": "always",
+                      "description": "Store every sample, including unchanged values."
+                    }
+                  },
+                  "required": [
+                    "mode"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "mode": {
+                      "type": "string",
+                      "const": "onChange",
+                      "description": "Store the first sample, changes and periodic confirmations."
+                    },
+                    "heartbeatSeconds": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 86400,
+                      "description": "Write the first actual sample at or after this many seconds since the last write (1 to 86400). No data is invented during outages."
+                    }
+                  },
+                  "required": [
+                    "mode",
+                    "heartbeatSeconds"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            },
             "publishQueue": {
               "description": "Opt-in MQTT output persistence; does not persist input subscriptions.",
               "type": "object",
@@ -2887,6 +2927,64 @@
                     "minLength": 1,
                     "description": "Prefix used when naming QuestDB tables for this topic"
                   },
+                  "archive": {
+                    "description": "Store every sample by default. Choose onChange with heartbeatSeconds for point telemetry, or publisher to accept data.archive on trusted topics. Data group overrides take priority.",
+                    "anyOf": [
+                      {
+                        "description": "Optional storage policy for scalar point measurements. Does not reduce MQTT traffic. Requires Archiver support.",
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "mode": {
+                                "type": "string",
+                                "const": "always",
+                                "description": "Store every sample, including unchanged values."
+                              }
+                            },
+                            "required": [
+                              "mode"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "object",
+                            "properties": {
+                              "mode": {
+                                "type": "string",
+                                "const": "onChange",
+                                "description": "Store the first sample, changes and periodic confirmations."
+                              },
+                              "heartbeatSeconds": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 86400,
+                                "description": "Write the first actual sample at or after this many seconds since the last write (1 to 86400). No data is invented during outages."
+                              }
+                            },
+                            "required": [
+                              "mode",
+                              "heartbeatSeconds"
+                            ],
+                            "additionalProperties": false
+                          }
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "mode": {
+                            "type": "string",
+                            "const": "publisher"
+                          }
+                        },
+                        "required": [
+                          "mode"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
                   "fiveMinuteTables": {
                     "description": "Exact numeric data tables to provision five-minute history for after the archiver observes their mapping.",
                     "maxItems": 128,
@@ -2937,6 +3035,64 @@
                         "name": {
                           "type": "string",
                           "minLength": 1
+                        },
+                        "archive": {
+                          "description": "Store every sample by default. Choose onChange with heartbeatSeconds for point telemetry, or publisher to accept data.archive on trusted topics. Data group overrides take priority.",
+                          "anyOf": [
+                            {
+                              "description": "Optional storage policy for scalar point measurements. Does not reduce MQTT traffic. Requires Archiver support.",
+                              "anyOf": [
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "mode": {
+                                      "type": "string",
+                                      "const": "always",
+                                      "description": "Store every sample, including unchanged values."
+                                    }
+                                  },
+                                  "required": [
+                                    "mode"
+                                  ],
+                                  "additionalProperties": false
+                                },
+                                {
+                                  "type": "object",
+                                  "properties": {
+                                    "mode": {
+                                      "type": "string",
+                                      "const": "onChange",
+                                      "description": "Store the first sample, changes and periodic confirmations."
+                                    },
+                                    "heartbeatSeconds": {
+                                      "type": "integer",
+                                      "minimum": 1,
+                                      "maximum": 86400,
+                                      "description": "Write the first actual sample at or after this many seconds since the last write (1 to 86400). No data is invented during outages."
+                                    }
+                                  },
+                                  "required": [
+                                    "mode",
+                                    "heartbeatSeconds"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "mode": {
+                                  "type": "string",
+                                  "const": "publisher"
+                                }
+                              },
+                              "required": [
+                                "mode"
+                              ],
+                              "additionalProperties": false
+                            }
+                          ]
                         },
                         "ingestMode": {
                           "type": "string",
