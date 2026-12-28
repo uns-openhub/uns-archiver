@@ -225,6 +225,9 @@ export const projectExtrasSchema = z.object({
       excludeTopics: archiveTopicExclusionsSchema.optional().describe(
         "MQTT topic exclusions for NEW incoming events only (for example example/maintenance/#). Takes precedence over every dataStorage include. An empty list excludes nothing. Reloaded with normal config refresh. Accepted queues, journal/legacy replay and existing database rows remain unchanged; use target pause to stop pending writes.",
       ),
+      deduplicateTableGroups: z.array(z.string().regex(/^(?:\*_)?[A-Za-z0-9][A-Za-z0-9_]*$/))
+        .optional()
+        .describe("Deduplicate table packets across routes by exact dataGroup or suffix (e.g. *_mes_trace). A wildcard requires a nonempty prefix. Explicit group modes and window_replace take priority. Requires QuestDB HTTP."),
       dataStorage: z
         .array(
           z.object({
