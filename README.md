@@ -5,6 +5,20 @@ UNS data and table packets to QuestDB. It discovers active topics through the
 controller, subscribes to configured MQTT topic filters, and publishes the resulting
 QuestDB table mappings back to the UNS infrastructure.
 
+## Deduplicate a family of event tables
+
+Set this field once inside `questdb` to cover all matching storage routes, including new lines:
+
+```json
+{
+  "deduplicateTableGroups": ["*_mes_trace"]
+}
+```
+
+The example profiles include this setting. Existing configurations without the field keep their current behavior. Use an exact group name or a leading `*_` followed by a literal suffix. Matching is case-sensitive and requires a nonempty prefix. For example, `line1_mes_trace` matches, while `line1_mes_trace_backup` does not. This rule affects table packets only. It overrides a route-wide append default and preserves explicit group modes and window replacement.
+
+Use the HTTP QuestDB writer. The first matching packet creates a WAL table with designated timestamp `time` and deduplication keys `time, topic, attribute, asset, objectType, objectId, eventId`. Retries must keep the original timestamp and event ID. Give each revision a distinct event ID. Check existing tables before enabling this rule: it does not migrate a table created with another clock or key set.
+
 ## Store changes and periodic confirmations
 
 Omitting `archive` keeps every reading. To reduce history volume without changing the publisher, configure a narrow gauge route in `questdb.dataStorage` like this one. Preserve the existing topic, prefix and ingestion mode when editing an existing route.

@@ -35,6 +35,7 @@
       "maxRows": 256,
       "maxPendingRows": 2048
     },
+    "deduplicateTableGroups": ["*_mes_trace"],
     "dataStorage": [
       {
         "tablePrefix": "uns_enterprise",

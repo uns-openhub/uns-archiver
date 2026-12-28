@@ -374,6 +374,8 @@ export interface ProjectAppConfig {
         } | undefined;
         /** MQTT topic exclusions for NEW incoming events only (for example example/maintenance/#). Takes precedence over every dataStorage include. An empty list excludes nothing. Reloaded with normal config refresh. Accepted queues, journal/legacy replay and existing database rows remain unchanged; use target pause to stop pending writes. */
         excludeTopics?: string[] | undefined;
+        /** Deduplicate table packets across routes by exact dataGroup or suffix (e.g. *_mes_trace). A wildcard requires a nonempty prefix. Explicit group modes and window_replace take priority. Requires QuestDB HTTP. */
+        deduplicateTableGroups?: string[] | undefined;
         dataStorage: {
             /** Prefix used when naming QuestDB tables for this topic */
             tablePrefix: string;

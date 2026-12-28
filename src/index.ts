@@ -47,6 +47,7 @@ import { buildServiceApiInteractions, type UnsProxyProcessWithApi } from "@uns-k
 
 import { ActiveUnsTopics, UnsTopicMetadata } from "./active-uns-topics.js";
 import { TopicMatcher } from "./topic-matcher.js";
+import { resolveIngestMode } from "./ingest-mode.js";
 import { archiveHeartbeat } from "./archive-policy.js";
 import { ArchiveTopicAdmission, archiveTopicExclusionsSchema } from "./archive-topic-admission.js";
 import { UnsPacket } from "@uns-kit/core/uns/uns-packet.js";
@@ -193,31 +194,6 @@ function minimizeSubscriptionFilters(filters: string[]): string[] {
         (other, otherIndex) => otherIndex !== index && filterSubsumes(other, candidate),
       ),
   );
-}
-
-type IngestMode = "append" | "dedup" | "window_replace" | undefined;
-type DataGroupOverride = {
-  name: string;
-  ingestMode?: IngestMode;
-  ingestModeData?: IngestMode;
-  ingestModeTable?: IngestMode;
-};
-
-function resolveIngestMode(storage: any, unsPacket: any): IngestMode {
-  const base: IngestMode = storage?.ingestMode;
-  const isData = !!unsPacket?.message?.data;
-  const isTable = !!unsPacket?.message?.table;
-  const dataGroup: string | undefined =
-    (isData && unsPacket?.message?.data?.dataGroup) || (isTable && unsPacket?.message?.table?.dataGroup) || undefined;
-  const groupOverride: DataGroupOverride | undefined = Array.isArray(storage?.dataGroups)
-    ? storage.dataGroups.find((g: any) => g?.name === dataGroup)
-    : undefined;
-
-  const modeFromGroup = groupOverride?.ingestMode;
-  const modeData = isData ? (groupOverride?.ingestModeData ?? storage?.ingestModeData) : undefined;
-  const modeTable = isTable ? (groupOverride?.ingestModeTable ?? storage?.ingestModeTable) : undefined;
-
-  return modeData ?? modeTable ?? modeFromGroup ?? base;
 }
 
 let config = await ConfigFile.loadConfig();
@@ -562,6 +538,7 @@ const legacyRuntimeSettings = (config as any).archiver as ArchiverRuntimeConfig 
 const legacyConfirmedEventIds = new Set<string>();
 const legacyStoragePolicyDigest = () => createHash("sha256").update(JSON.stringify({
   storage: config.questdb.dataStorage, identityEnrichmentEnabled,
+  deduplicateTableGroups: config.questdb.deduplicateTableGroups,
 })).digest("hex");
 await ensureEventStorageDirectories();
 const legacyImports = new LegacyImportManager({
@@ -704,10 +681,10 @@ async function writeLegacyPacket(event: LegacyEvent, context: { startedAt: strin
   try {
     const result = await writeLegacyEvent(event, {
       findStorage: topic => TopicMatcher.findStorage(config, topic),
-      getMode: packet => resolveIngestMode(TopicMatcher.findStorage(config, event.topic), packet),
+      getMode: packet => resolveIngestMode(TopicMatcher.findStorage(config, event.topic), packet, config.questdb.deduplicateTableGroups),
       write: async packet => {
         const storage = TopicMatcher.findStorage(config, event.topic)!;
-        const mode = resolveIngestMode(storage, packet);
+        const mode = resolveIngestMode(storage, packet, config.questdb.deduplicateTableGroups);
         if (!mqttEvent._archiverIdentity) {
           const eventTime = resolvePacketEventTime(packet);
           if (eventTime) mqttEvent._archiverIdentity = { schemaVersion: 1, status: "retry",
@@ -2179,7 +2156,7 @@ async function processEvent(
       return true;
     }
 
-    const ingestMode = resolveIngestMode(storage, unsPacket);
+    const ingestMode = resolveIngestMode(storage, unsPacket, config.questdb.deduplicateTableGroups);
     // Advertise the actual archive cadence, including group and publisher overrides.
     const heartbeatMs = ingestMode === "window_replace" ? undefined : archiveHeartbeat(storage, unsPacket);
     let mappingUpdated = false;

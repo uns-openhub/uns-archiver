@@ -2916,6 +2916,14 @@
                 "pattern": "^(?![!])(?:[^+#\\0/]*|\\+)(?:\\/(?:[^+#\\0/]*|\\+))*(?:\\/#)?$|^#$"
               }
             },
+            "deduplicateTableGroups": {
+              "description": "Deduplicate table packets across routes by exact dataGroup or suffix (e.g. *_mes_trace). A wildcard requires a nonempty prefix. Explicit group modes and window_replace take priority. Requires QuestDB HTTP.",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^(?:\\*_)?[A-Za-z0-9][A-Za-z0-9_]*$"
+              }
+            },
             "dataStorage": {
               "minItems": 1,
               "type": "array",
