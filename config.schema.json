@@ -202,6 +202,12 @@
               "minLength": 1,
               "description": "Process name used in MQTT topics and logs."
             },
+            "instanceDescription": {
+              "description": "Public description of this instance's role, inputs and outputs for operators and MCP. Use plain text without credentials or secret references.",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            },
             "handover": {
               "default": true,
               "type": "boolean"
@@ -1502,7 +1508,7 @@
               "type": "string"
             },
             "archive": {
-              "description": "Default archive request for scalar Data on this output. Omit to keep existing behaviour. A signal can override it with data.archive.",
+              "description": "Storage request for raw Data and Table telemetry. Override with data.archive or table.archive. Use always for events and exact sampling.",
               "anyOf": [
                 {
                   "type": "object",
@@ -2936,10 +2942,10 @@
                     "description": "Prefix used when naming QuestDB tables for this topic"
                   },
                   "archive": {
-                    "description": "Store every sample by default. Choose onChange with heartbeatSeconds for point telemetry, or publisher to accept data.archive on trusted topics. Data group overrides take priority.",
+                    "description": "Store every sample by default. Choose onChange with heartbeatSeconds for telemetry, or publisher to honor data.archive or table.archive. Tables require an explicit archive rule on an append data group.",
                     "anyOf": [
                       {
-                        "description": "Optional storage policy for scalar point measurements. Does not reduce MQTT traffic. Requires Archiver support.",
+                        "description": "Optional storage policy for scalar readings and telemetry rows. Does not reduce MQTT traffic. Requires Archiver support.",
                         "anyOf": [
                           {
                             "type": "object",
@@ -3045,10 +3051,10 @@
                           "minLength": 1
                         },
                         "archive": {
-                          "description": "Store every sample by default. Choose onChange with heartbeatSeconds for point telemetry, or publisher to accept data.archive on trusted topics. Data group overrides take priority.",
+                          "description": "Store every sample by default. Choose onChange with heartbeatSeconds for telemetry, or publisher to honor data.archive or table.archive. Tables require an explicit archive rule on an append data group.",
                           "anyOf": [
                             {
-                              "description": "Optional storage policy for scalar point measurements. Does not reduce MQTT traffic. Requires Archiver support.",
+                              "description": "Optional storage policy for scalar readings and telemetry rows. Does not reduce MQTT traffic. Requires Archiver support.",
                               "anyOf": [
                                 {
                                   "type": "object",

@@ -350,3 +350,33 @@ test("durable input accepts append writes and validates dedup against the design
   await assert.rejects(writer.writeUnsPacket(packet, "wrong_timestamp", topic, undefined, "dedup"), /does not have the archive measurement dedup keys/);
   assert.equal(sender.calls.filter(([method]) => method === "table").length, 2);
 });
+
+test("table onChange writes a complete product switch, confirmation and first row after an outage", async () => {
+  const sender = new FakeQuestDbSender();
+  const writer = new QuestDBWriter(sender as unknown as Sender, undefined, { maxRows: 1 });
+  const start = Date.parse("2026-07-19T12:00:00Z");
+  const jobs = [];
+  for (let i = 0; i < 3600; i++) {
+    const ms = i * 500;
+    if (ms >= 750000 && ms < 1350000) continue;
+    jobs.push(writer.writeUnsPacket({
+      version: "2.0.0",
+      message: { table: {
+        time: new Date(start + ms).toISOString(),
+        dataGroup: "telemetry",
+        columns: {
+          product: { type: "string", value: ms < 360000 ? "A" : "B" },
+          speed: { type: "double", value: ms < 610000 ? 0 : 7 },
+        },
+      } },
+    } as never, "demo", "plant/line/roll/process/main/data", undefined, "append", undefined,
+    { heartbeatMs: 300000 }));
+  }
+  await Promise.all(jobs);
+  assert.equal(jobs.length, 2400);
+  const values = (method: string, field?: string) =>
+    sender.calls.filter(([op, name]) => op === method && name === field).map(call => call[2]);
+  assert.deepEqual(values("at"), [0, 300, 360, 610, 1350, 1650].map(t => start + t * 1000));
+  assert.deepEqual(values("stringColumn", "product"), ["A","A","B","B","B","B"]);
+  assert.deepEqual(values("floatColumn", "speed"), [0,0,0,7,7,7]);
+});

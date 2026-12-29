@@ -1170,8 +1170,7 @@ async function publishQuestDbMappingSnapshot() {
       return tableSuffixes.flatMap((suffix) =>
         getObservedDataGroups(topic, suffix).map((dataGroup) => ({
           tableName: buildQuestDbTableName(tablePrefix, dataGroup, suffix),
-          archiveHeartbeatMs: suffix === "_data"
-            ? topicObservations.heartbeat(sanitizeTopicName(topic), dataGroup) : undefined,
+          archiveHeartbeatMs: topicObservations.heartbeat(sanitizeTopicName(topic), dataGroup, suffix),
           tablePrefix,
           dataGroup,
           suffix,
@@ -2158,13 +2157,13 @@ async function processEvent(
 
     const ingestMode = resolveIngestMode(storage, unsPacket, config.questdb.deduplicateTableGroups);
     // Advertise the actual archive cadence, including group and publisher overrides.
-    const heartbeatMs = ingestMode === "window_replace" ? undefined : archiveHeartbeat(storage, unsPacket);
+    const heartbeatMs = archiveHeartbeat(storage, unsPacket, ingestMode);
     let mappingUpdated = false;
     if (unsPacket.message.data) {
       mappingUpdated = recordObservedDataGroup(inputTopic, "data", unsPacket.message.data.dataGroup, heartbeatMs) || mappingUpdated;
     }
     if (unsPacket.message.table) {
-      mappingUpdated = recordObservedDataGroup(inputTopic, "table", unsPacket.message.table.dataGroup) || mappingUpdated;
+      mappingUpdated = recordObservedDataGroup(inputTopic, "table", unsPacket.message.table.dataGroup, heartbeatMs) || mappingUpdated;
     }
     if (mappingUpdated) {
       await publishQuestDbMapping();

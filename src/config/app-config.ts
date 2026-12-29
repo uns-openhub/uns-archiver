@@ -12,6 +12,8 @@ export interface ProjectAppConfig {
         instanceMode?: "wait" | "force" | "handover";
         /** Process name used in MQTT topics and logs. */
         processName: string;
+        /** Public description of this instance's role, inputs and outputs for operators and MCP. Use plain text without credentials or secret references. */
+        instanceDescription?: string | undefined;
         handover?: boolean;
         /** Opt-in controller-correlated MQTT handover protocol. */
         handoverProtocol?: ("correlated-v1" | "correlated-v2") | undefined;
@@ -125,7 +127,7 @@ export interface ProjectAppConfig {
         cert?: string | undefined;
         key?: string | undefined;
         servername?: string | undefined;
-        /** Default archive request for scalar Data on this output. Omit to keep existing behaviour. A signal can override it with data.archive. */
+        /** Storage request for raw Data and Table telemetry. Override with data.archive or table.archive. Use always for events and exact sampling. */
         archive?: ({
             /** Store every sample, including unchanged values. */
             mode: "always";
@@ -379,7 +381,7 @@ export interface ProjectAppConfig {
         dataStorage: {
             /** Prefix used when naming QuestDB tables for this topic */
             tablePrefix: string;
-            /** Store every sample by default. Choose onChange with heartbeatSeconds for point telemetry, or publisher to accept data.archive on trusted topics. Data group overrides take priority. */
+            /** Store every sample by default. Choose onChange with heartbeatSeconds for telemetry, or publisher to honor data.archive or table.archive. Tables require an explicit archive rule on an append data group. */
             archive?: (({
                 /** Store every sample, including unchanged values. */
                 mode: "always";
@@ -404,7 +406,7 @@ export interface ProjectAppConfig {
             /** Per-dataGroup ingestion mode overrides */
             dataGroups?: {
                 name: string;
-                /** Store every sample by default. Choose onChange with heartbeatSeconds for point telemetry, or publisher to accept data.archive on trusted topics. Data group overrides take priority. */
+                /** Store every sample by default. Choose onChange with heartbeatSeconds for telemetry, or publisher to honor data.archive or table.archive. Tables require an explicit archive rule on an append data group. */
                 archive?: (({
                     /** Store every sample, including unchanged values. */
                     mode: "always";

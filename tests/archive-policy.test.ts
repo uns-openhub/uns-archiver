@@ -101,3 +101,51 @@ test("changes can batch, but a repeat must wait for its own anchor", async () =>
   await Promise.all(jobs);
   assert.equal(done, true);
 });
+
+const telemetry = { dataGroups: [{ name: "telemetry", archive: publisher }] };
+function row(ms: number, product = "A", speed = 0, extra = {}) {
+  const columns = { product: { type: "string", value: product }, speed: { type: "double", value: speed } };
+  return { message: { table: { time: new Date(ms).toISOString(), dataGroup: "telemetry",
+    columns, archive: onChange, ...extra } } } as unknown as IUnsPacket;
+}
+
+test("only sample an opted-in append group, never events or replacement windows", () => {
+  const packet = row(0);
+  assert.equal(archiveHeartbeat({ archive: onChange }, packet), undefined);
+  assert.equal(archiveHeartbeat(telemetry, packet, "append"), 300000);
+  assert.equal(archiveHeartbeat(telemetry, packet, "dedup"), undefined);
+  assert.equal(archiveHeartbeat(telemetry, packet, "window_replace"), undefined);
+  assert.equal(archiveHeartbeat({dataGroups:[{name:"telemetry", archive:onChange}]},
+    row(0,"A",0,{archive:undefined}),"append"), 300000);
+  for (const extra of [{ eventId: "1" }, { intervalStart: 2 }, { deleted: true }, { lastSeen: 5 },
+    { archive: {} }, { archive: {mode:"always"} }, { archive: undefined }]) {
+    assert.equal(archiveHeartbeat(telemetry, row(0, "A", 0, extra)), undefined);
+  }
+  assert.equal(archiveHeartbeat(telemetry, { ...packet, message: { ...packet.message, ...sample(0).message } }), undefined);
+});
+
+test("store the whole row on product, cell, identity or schema change and re-anchor after silence", async () => {
+  const sampler = new ArchiveSampler();
+  const saved: number[] = [];
+  const send = async (ms: number, packet = row(ms), identity = "line") =>
+    sampler.write("table", packet, archiveHeartbeat(telemetry, packet), identity, async () => { saved.push(ms); });
+  await send(0);
+  const columns = row(1).message.table!.columns;
+  await send(1, row(1, "A", 0, { columns: {speed: columns.speed, product: columns.product} }));
+  await send(299999);
+  await send(300000);
+  await send(300001, row(300001, "B"));
+  await send(300002, row(300002, "B", 1));
+  await send(300003, row(300003, "B", 1));
+  await send(1200000, row(1200000, "B", 1));
+  await send(1200001, row(1200001, "B", 1), "line2");
+  assert.deepEqual(saved, [0,300000,300001,300002,1200000,1200001]);
+  const cells = [{type:"double",value:0}, {type:"double",value:null}, {type:"double",value:0},
+    {type:"float",value:0}, {type:"float",value:0,uom:"A"}];
+  for (const [i, cell] of cells.entries()) {
+    const ms = 1300000 + i * 2;
+    await send(ms, row(ms,"A",0,{columns:{speed:cell}}));
+    await send(ms+1, row(ms+1,"A",0,{columns:{speed:cell}}));
+  }
+  assert.deepEqual(saved.slice(6), [1300000,1300002,1300004,1300006,1300008]);
+});
