@@ -25,3 +25,14 @@ test('mapping publishes a changed effective heartbeat only for its data topic an
   o.reconcile(['a']);
   assert.equal(o.heartbeat('b', 'g'), undefined);
 });
+
+test('table and scalar on the same topic and group have independent heartbeats', () => {
+  const o = new TopicObservations();
+  o.record('a', 'data', 'g', 5000);
+  assert.equal(o.record('a', 'table', 'g', 300000), true);
+  assert.equal(o.record('a', 'table', 'g', 300000), false);
+  assert.equal(o.heartbeat('a', 'g', '_table'), 300000);
+  assert.equal(o.record('a', 'table', 'g'), true);
+  assert.equal(o.heartbeat('a', 'g', '_table'), undefined);
+  assert.equal(o.heartbeat('a', 'g', '_data'), 5000);
+});

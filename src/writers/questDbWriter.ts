@@ -107,7 +107,7 @@ export class QuestDBWriter {
     const { packet, prefix, meta, mode, identity, maxBatchWaitMs, eventTimeMicros } = entry.payload;
     const resolved = resolvePacketTargets(packet, prefix);
     if (resolved.length !== 1 || resolved[0].table !== entry.table) throw new Error("Retained target does not match packet; review required");
-    await this.writeUnsPacketDirect(packet, prefix, entry.topic, meta, mode, identity, { maxBatchWaitMs, eventTimeMicros, heartbeatMs: entry.payload.heartbeatMs });
+    await this.writeUnsPacketDirect(packet, prefix, entry.topic, meta, mode, identity, { maxBatchWaitMs, eventTimeMicros, legacyKey: entry.legacyKey, heartbeatMs: entry.payload.heartbeatMs });
   }
   private readonly questDbExecConfig: QuestDbExecConfig | null;
   private readonly clearedWindows = new Set<string>();
@@ -286,12 +286,14 @@ export class QuestDBWriter {
     writeOptions?: WriteOptions,
   ) {
     const write = () => this.persistPacket(unsPacket, matchingTable, inputTopic, topicMeta, ingestMode, entityIdentity, writeOptions);
-    const data = unsPacket.message.data;
+    const { data, table: row } = unsPacket.message;
+    const sample = data ?? row;
     // Keep ordinary installations on the original write path.
-    if (!data || (!writeOptions?.heartbeatMs && this.sampler.empty)) return write();
-    const table = buildQuestDbTableName(matchingTable, data.dataGroup, "_data");
+    if (!sample || (!writeOptions?.heartbeatMs && this.sampler.empty)) return write();
+    const table = buildQuestDbTableName(matchingTable, sample.dataGroup, data ? "_data" : "_table");
     const key = JSON.stringify([table, normalizeQuestDbFullTopic(inputTopic)]);
-    const bypass = unsPacket.message.table || ingestMode === "window_replace" || writeOptions?.legacyKey || writeOptions?.eventTimeMicros;
+    const bypass = (row && ingestMode === "dedup") || ingestMode === "window_replace"
+      || writeOptions?.legacyKey || writeOptions?.eventTimeMicros;
     return this.sampler.write(key, unsPacket, bypass ? undefined : writeOptions?.heartbeatMs, [entityIdentity, topicMeta], write);
   }
 

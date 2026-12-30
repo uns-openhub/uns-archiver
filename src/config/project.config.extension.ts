@@ -10,7 +10,7 @@ import {
 const storagePolicy = z.union([
   archivePolicySchema,
   z.strictObject({ mode: z.literal("publisher") }),
-]).optional().describe("Store every sample by default. Choose onChange with heartbeatSeconds for point telemetry, or publisher to accept data.archive on trusted topics. Data group overrides take priority.");
+]).optional().describe("Store every sample by default. Choose onChange with heartbeatSeconds for telemetry, or publisher to honor data.archive or table.archive. Tables require an explicit archive rule on an append data group.");
 
 const nonEmptySecretValueSchema = secretValueSchema.refine(
   (value) => typeof value !== "string" || value.trim().length > 0,
